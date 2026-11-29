@@ -14,10 +14,18 @@ node_modules/
 .idea
 .vscode/
 
-# Environment
+# Environment & Secrets
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.cert
+*.crt
+*credential*
+*.secret
+*.sql
+*.sqlite
 
 # Coverage
 coverage/

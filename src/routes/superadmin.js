@@ -1796,10 +1796,9 @@ router.put('/employees/:emp_no', async (req, res) => {
       const [userRows] = await db.query('SELECT id FROM users WHERE emp_no = ?', [req.params.emp_no]);
       if (userRows.length) {
         const hashed = await bcrypt.hash(password, 10);
-        // Also update old_password to support legacy plaintext login as requested
         await db.query(
-          'UPDATE users SET password = ?, old_password = ?, updated_at = NOW() WHERE emp_no = ?', 
-          [hashed, password, req.params.emp_no]
+          'UPDATE users SET password = ?, old_password = NULL, updated_at = NOW() WHERE emp_no = ?', 
+          [hashed, req.params.emp_no]
         );
       }
     }

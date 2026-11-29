@@ -12,6 +12,9 @@
  *   API_URL=https://apps.acceleronsolutions.io/gcars2/api node backend/scripts/test-workflows.js
  */
 
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '../.env') });
+
 const API_BASE = process.env.API_URL || 'http://localhost:5040/api';
 
 async function req(endpoint, options = {}) {
@@ -49,51 +52,27 @@ async function run() {
   console.log('🔑 1. Authenticating as Super Admin...');
   let adminAuth;
 
-  const customUser = process.argv[2] || process.env.ADMIN_USER;
-  const customPass = process.argv[3] || process.env.ADMIN_PASS;
+  const adminUser = process.env.ADMIN_USER || process.argv[2];
+  const adminPass = process.env.ADMIN_PASS || process.argv[3];
 
-  const candidateList = customUser && customPass 
-    ? [{ u: customUser, p: customPass }]
-    : [
-        { u: 'superadmin@gainwellindia.com', p: '12345' },
-        { u: 'superadmin@gainwellindia.com', p: 'password' },
-        { u: 'superadmin@gainwellindia.com', p: 'Admin@1234' },
-        { u: 'superadmin@gainwellindia.com', p: 'SuperAdmin@2026' },
-        { u: 'superadmin@gainwellindia.com', p: 'admin' },
-        { u: 'superadmin', p: 'SuperAdmin@2026' },
-        { u: 'superadmin', p: 'password' },
-        { u: 'superadmin', p: '12345' },
-        { u: 'anirban.deysarkar@gainwellindia.com', p: '12345' },
-        { u: 'anirban.deysarkar@gainwellindia.com', p: 'password' },
-        { u: 'admin_gcars', p: 'Admin@1234' },
-        { u: '6044', p: 'password' },
-      ];
-
-  for (const cred of candidateList) {
-    try {
-      const auth = await login(cred.u, cred.p);
-      const isSA = ['superadmin', 'super_admin'].includes(auth.user.user_type) || 
-                   auth.user.roles?.some(r => ['superadmin', 'super_admin'].includes(r));
-      if (isSA) {
-        adminAuth = auth;
-        console.log(`   ✅ Logged in as Super Admin: "${auth.user.username}" (type: ${auth.user.user_type}, roles: [${auth.user.roles.join(', ')}])`);
-        break;
-      } else {
-        console.log(`   ℹ️  User "${cred.u}" authenticated, but role is [${auth.user.roles.join(', ')}] (not Super Admin). Trying next...`);
-      }
-    } catch (e) {
-      // try next candidate
-    }
-  }
-
-  if (!adminAuth) {
+  if (!adminUser || !adminPass) {
     throw new Error(
-      'Could not authenticate as a Super Admin with default credentials.\n' +
-      'Please run the script providing your superadmin credentials:\n' +
-      '  node backend/scripts/test-workflows.js <username> <password>\n' +
-      'Example: node backend/scripts/test-workflows.js superadmin@gainwellindia.com MyPassword'
+      'Missing superadmin credentials.\n' +
+      'Please provide credentials via environment variables or CLI arguments:\n' +
+      '  ADMIN_USER=your_admin ADMIN_PASS=your_password node backend/scripts/test-workflows.js\n' +
+      'Or pass directly:\n' +
+      '  node backend/scripts/test-workflows.js <username> <password>'
     );
   }
+
+  const auth = await login(adminUser, adminPass);
+  const isSA = ['superadmin', 'super_admin'].includes(auth.user.user_type) || 
+               auth.user.roles?.some(r => ['superadmin', 'super_admin'].includes(r));
+  if (!isSA) {
+    throw new Error(`User "${adminUser}" is authenticated but does not have superadmin privileges (roles: [${(auth.user.roles || []).join(', ')}]).`);
+  }
+  adminAuth = auth;
+  console.log(`   ✅ Logged in as Super Admin: "${auth.user.username}" (type: ${auth.user.user_type}, roles: [${auth.user.roles.join(', ')}])`);
 
   // Step 2: Validate /api/superadmin/workflows
   console.log('\n📋 2. Verifying Workflow Configuration API...');

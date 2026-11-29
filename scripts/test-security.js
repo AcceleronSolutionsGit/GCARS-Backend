@@ -9,8 +9,16 @@
  * 5. SEC-06: Authenticated retrieval of attachments with query token succeeds
  */
 
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '../.env') });
+
 const API_BASE = process.env.API_URL || 'http://localhost:5040/api';
 const ROOT_BASE = API_BASE.replace(/\/api\/?$/, '');
+
+const ADMIN_USER = process.env.ADMIN_USER || process.argv[2];
+const ADMIN_PASS = process.env.ADMIN_PASS || process.argv[3];
+const TEST_USER  = process.env.TEST_USER  || process.argv[4];
+const TEST_PASS  = process.env.TEST_PASS  || process.argv[5];
 
 async function req(url, options = {}) {
   const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
@@ -52,18 +60,23 @@ async function run() {
 
   // ── TEST 3: Authenticate Test Users ───────────────────────────
   console.log('\n🔑 Test 3: Authenticating Users...');
+  if (!ADMIN_USER || !ADMIN_PASS || !TEST_USER || !TEST_PASS) {
+    console.error('   ❌ FAIL: Test credentials not set. Set ADMIN_USER, ADMIN_PASS, TEST_USER, TEST_PASS in .env or pass as arguments.');
+    process.exit(1);
+  }
+
   const saLogin = await req(`${API_BASE}/auth/login`, {
     method: 'POST',
-    body: JSON.stringify({ email: 'superadmin@gainwellindia.com', password: '12345' })
+    body: JSON.stringify({ email: ADMIN_USER, password: ADMIN_PASS })
   });
-  assert(saLogin.status === 200 && saLogin.data.token, 'Superadmin logged in successfully');
+  assert(saLogin.status === 200 && saLogin.data.token, `Superadmin (${ADMIN_USER}) logged in successfully`);
   const saToken = saLogin.data.token;
 
   const empLogin = await req(`${API_BASE}/auth/login`, {
     method: 'POST',
-    body: JSON.stringify({ email: '7530', password: 'Dpscl1234' })
+    body: JSON.stringify({ email: TEST_USER, password: TEST_PASS })
   });
-  assert(empLogin.status === 200 && empLogin.data.token, 'Standard employee (7530 - Sanjib Chandra) logged in successfully');
+  assert(empLogin.status === 200 && empLogin.data.token, `Standard employee (${TEST_USER}) logged in successfully`);
   const empToken = empLogin.data.token;
 
   // ── TEST 4: Master Quarterly Budget Authorization (SEC-05) ────
@@ -104,12 +117,12 @@ async function run() {
   assert(createRes.status === 201 && createRes.data.id, `Created test request ID ${createRes.data.id} (${createRes.data.capex_no})`);
   const testReqId = createRes.data.id;
 
-  // Employee 7530 is a standard employee, NOT the supervisor or finance approver.
+  // Test user is a standard employee, NOT the supervisor or finance approver.
   // Attempting to approve without holding the role must be BLOCKED with 403 Forbidden.
   const unauthorizedApprove = await req(`${API_BASE}/requests/${testReqId}/approve`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${empToken}` },
-    body: JSON.stringify({ comment: 'Unauthorized approval attempt by employee 7530' })
+    body: JSON.stringify({ comment: `Unauthorized approval attempt by employee ${TEST_USER}` })
   });
   assert(unauthorizedApprove.status === 403, `Unauthorized approval attempt returned ${unauthorizedApprove.status} (expected: 403 Forbidden)`);
   assert(unauthorizedApprove.data.message.includes('Forbidden') || unauthorizedApprove.data.message.includes('authorized'), 
@@ -119,7 +132,7 @@ async function run() {
   const unauthorizedReject = await req(`${API_BASE}/requests/${testReqId}/reject`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${empToken}` },
-    body: JSON.stringify({ comment: 'Unauthorized reject attempt by employee 7530' })
+    body: JSON.stringify({ comment: `Unauthorized reject attempt by employee ${TEST_USER}` })
   });
   assert(unauthorizedReject.status === 403, `Unauthorized rejection attempt returned ${unauthorizedReject.status} (expected: 403 Forbidden)`);
 

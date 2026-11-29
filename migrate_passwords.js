@@ -36,10 +36,14 @@ const bcrypt = require('bcryptjs');
     }
 
     // Plain-text password — hash it now
-    const plainText = u.password || 'password'; // fallback if null/empty
+    const plainText = u.password;
+    if (!plainText) {
+      skipped++;
+      continue;
+    }
     const hashed    = await bcrypt.hash(plainText, 10);
     await conn.execute(
-      'UPDATE users SET password = ?, updated_at = NOW() WHERE id = ?',
+      'UPDATE users SET password = ?, old_password = NULL, updated_at = NOW() WHERE id = ?',
       [hashed, u.id]
     );
     console.log(`  ✔ Migrated: ${u.username} (id=${u.id})`);
