@@ -49,27 +49,27 @@ router.get('/dashboard-summary', async (req, res) => {
   try {
     const { year = new Date().getFullYear() } = req.query;
 
-    // Determine if the caller has admin-level access
-    const ADMIN_ROLES = ['admin', 'superadmin', 'super_admin'];
-    const isAdmin = ADMIN_ROLES.includes(req.user?.user_type) ||
-                    req.user?.roles?.some(r => ADMIN_ROLES.includes(r));
-    const empNo   = req.user?.emp_no;
+    // Determine if the caller has organization-wide report access (Admin / Finance / CFO / CMD / Report Viewer)
+    const ORG_REPORT_ROLES = ['admin', 'superadmin', 'super_admin', 'finance', 'finance_admin', 'cfo', 'cmd', 'accountant', 'report_view'];
+    const isAdmin = ORG_REPORT_ROLES.includes(req.user?.user_type) ||
+                    req.user?.roles?.some(r => ORG_REPORT_ROLES.includes(r));
+    const empNo   = req.user?.emp_no || '';
 
-    // Non-admin users are scoped to their own requests only
-    const userFilter = isAdmin ? '' : ' AND cr.emp_no = ?';
-    const userParams = isAdmin ? [year] : [year, empNo];
+    // Non-privileged users are scoped to their own requests or approvals
+    const userFilter = isAdmin ? '' : ' AND (cr.emp_no = ? OR cr.active_approver_emp_no = ?)';
+    const userParams = isAdmin ? [year] : [year, empNo, empNo];
 
     // ── Core KPI aggregation ──────────────────────────────────
     const [sRows] = await db.query(
       `SELECT
         COUNT(*) as total,
-        SUM(CASE WHEN cr.status IN ('Approved', 'COMPLETE', 'PO CREATED', 'SANCTION NUMBER GENERATED', 'ASSET CREATED') THEN 1 ELSE 0 END) as approved,
+        SUM(CASE WHEN cr.status IN ('Approved', 'Sanction number generated', 'SANCTION NUMBER GENERATED', 'COMPLETE', 'PO CREATED', 'ASSET CREATED') THEN 1 ELSE 0 END) as approved,
         SUM(CASE WHEN cr.status IN ('Pending', 'Initiated', 'IN PROGRESS', 'IN STOCK') THEN 1 ELSE 0 END) as pending,
         SUM(CASE WHEN cr.status IN ('Rejected', 'REJECT', 'FAIL') THEN 1 ELSE 0 END) as rejected,
         SUM(CASE WHEN cr.budget_type IN (1, 2) OR cr.request_type = 'CAPEX' THEN 1 ELSE 0 END) as capex_count,
         SUM(CASE WHEN cr.budget_type = 3 OR cr.request_type = 'OPEX' THEN 1 ELSE 0 END) as opex_count,
         COALESCE(SUM(COALESCE(cr.amount_ext_gst, cr.approve_amount, cr.actual_cost, 0)), 0) as total_amount,
-        COALESCE(SUM(CASE WHEN cr.status IN ('Approved', 'COMPLETE', 'PO CREATED', 'SANCTION NUMBER GENERATED', 'ASSET CREATED')
+        COALESCE(SUM(CASE WHEN cr.status IN ('Approved', 'Sanction number generated', 'SANCTION NUMBER GENERATED', 'COMPLETE', 'PO CREATED', 'ASSET CREATED')
                           THEN COALESCE(cr.amount_ext_gst, cr.approve_amount, cr.actual_cost, 0) ELSE 0 END), 0) as approved_amount
        FROM capex_request cr WHERE YEAR(cr.created_at) = ?${userFilter}`,
       userParams
@@ -107,7 +107,7 @@ router.get('/dashboard-summary', async (req, res) => {
       const [sbuRows] = await db.query(
         `SELECT me.sbu, COUNT(*) as count, COALESCE(SUM(COALESCE(cr.amount_ext_gst, cr.approve_amount, cr.actual_cost, 0)), 0) as amount
          FROM capex_request cr
-         LEFT JOIN capex_master_employee me ON me.emp_no = cr.emp_no
+         LEFT JOIN (SELECT emp_no, MAX(sbu) as sbu FROM capex_master_employee GROUP BY emp_no) me ON me.emp_no = cr.emp_no
          WHERE YEAR(cr.created_at) = ?
          GROUP BY me.sbu ORDER BY count DESC LIMIT 10`,
         [year]
@@ -141,27 +141,57 @@ router.get('/all-requests', async (req, res) => {
   try {
     const { status, year, sbu, request_type, search = '' } = req.query;
 
-    const ADMIN_ROLES = ['admin', 'superadmin', 'super_admin'];
-    const isAdmin = ADMIN_ROLES.includes(req.user?.user_type) ||
-                    req.user?.roles?.some(r => ADMIN_ROLES.includes(r));
+    const ORG_REPORT_ROLES = ['admin', 'superadmin', 'super_admin', 'finance', 'finance_admin', 'cfo', 'cmd', 'accountant', 'report_view', 'budget_owner'];
+    const canViewAll = ORG_REPORT_ROLES.includes(req.user?.user_type) ||
+                       req.user?.roles?.some(r => ORG_REPORT_ROLES.includes(r));
 
     let where  = 'WHERE 1=1';
     const params = [];
 
-    // Non-admin scope: requester, active approver, or prior track participant
-    if (!isAdmin) {
+    // Non-privileged scope: requester, active approver (by emp_no or role), or prior track participant
+    if (!canViewAll) {
+      const empNo = req.user?.emp_no || '__NONE__';
+      const userRoles = [req.user?.user_type, ...(req.user?.roles || [])].filter(Boolean);
       where += ` AND (
         cr.emp_no = ?
         OR cr.active_approver_emp_no = ?
+        ${userRoles.length ? 'OR cr.active_approver IN (?)' : ''}
         OR EXISTS (SELECT 1 FROM capex_request_track crt WHERE crt.capex_request_id = cr.id AND crt.emp_no = ?)
       )`;
-      params.push(req.user.emp_no, req.user.emp_no, req.user.emp_no);
+      if (userRoles.length) {
+        params.push(empNo, empNo, userRoles, empNo);
+      } else {
+        params.push(empNo, empNo, empNo);
+      }
     }
 
-    // Optional filters
-    if (status)       { where += ' AND cr.status = ?';            params.push(status); }
-    if (year)         { where += ' AND YEAR(cr.created_at) = ?';  params.push(year); }
-    if (request_type) { where += ' AND cr.request_type = ?';      params.push(request_type); }
+    // Optional filters (normalizing V2 + legacy statuses)
+    if (status) {
+      if (status === 'Approved') {
+        where += " AND cr.status IN ('Approved', 'Sanction number generated', 'SANCTION NUMBER GENERATED', 'COMPLETE', 'PO CREATED', 'ASSET CREATED')";
+      } else if (status === 'Pending') {
+        where += " AND cr.status IN ('Pending', 'Initiated', 'IN PROGRESS', 'IN STOCK')";
+      } else if (status === 'Rejected') {
+        where += " AND cr.status IN ('Rejected', 'REJECT', 'FAIL')";
+      } else {
+        where += ' AND cr.status = ?';
+        params.push(status);
+      }
+    }
+    if (year && String(year).toLowerCase() !== 'all') {
+      where += ' AND YEAR(cr.created_at) = ?';
+      params.push(year);
+    }
+    if (request_type) {
+      if (request_type === 'CAPEX') {
+        where += " AND (cr.request_type = 'CAPEX' OR (cr.request_type IS NULL AND cr.budget_type IN (1, 2)))";
+      } else if (request_type === 'OPEX') {
+        where += " AND (cr.request_type = 'OPEX' OR cr.budget_type = 3)";
+      } else {
+        where += ' AND cr.request_type = ?';
+        params.push(request_type);
+      }
+    }
     if (sbu)          { where += ' AND me.sbu LIKE ?';            params.push(`%${sbu}%`); }
     if (search)       {
       where += ' AND (cr.capex_no LIKE ? OR cr.asset_name LIKE ? OR me.name LIKE ?)';
@@ -169,19 +199,26 @@ router.get('/all-requests', async (req, res) => {
     }
 
     const [rows] = await db.query(
-      `SELECT cr.capex_no, me.name as requester_name, me.sbu, me.location, me.grade,
+      `SELECT cr.id, cr.capex_no, me.name as requester_name, me.sbu, me.location, me.grade,
               cr.created_at as requested_date, ag.name as asset_group, at2.asset_name as asset_type,
               bt.budget_type, cr.sanction_no, cr.asset_name, cr.asset_description,
-              cr.asset_quantity, cr.amount_ext_gst, cr.approve_amount,
-              cr.status, cr.active_approver as pending_with, cr.request_type,
+              cr.asset_quantity,
+              COALESCE(cr.amount_ext_gst, cr.approve_amount, cr.actual_cost, 0) as amount_ext_gst,
+              cr.approve_amount,
+              cr.status, cr.active_approver as pending_with,
+              COALESCE(cr.request_type, CASE WHEN cr.budget_type = 3 THEN 'OPEX' ELSE 'CAPEX' END) as request_type,
               cr.target_sbu, cr.target_location,
               DATEDIFF(COALESCE(cr.finance_approve_date, cr.cmd_approve_date, cr.cfo_approve_date, NOW()), cr.created_at) as aging_days,
-              cr.asset_generate_status, cr.asset_no,
+              cr.asset_generate_status, cr.asset_no, cr.sap_status,
               cr.supervisor_approve, cr.owner_approve, cr.accountant_approve,
               cr.cfo_approve, cr.cmd_approve, cr.finance_approve,
               cr.supervisor_comment, cr.budget_owner_comment, cr.failed_txt
        FROM capex_request cr
-       LEFT JOIN capex_master_employee me ON me.emp_no = cr.emp_no
+       LEFT JOIN (
+         SELECT emp_no, MAX(name) as name, MAX(sbu) as sbu, MAX(location) as location, MAX(grade) as grade
+         FROM capex_master_employee
+         GROUP BY emp_no
+       ) me ON me.emp_no = cr.emp_no
        LEFT JOIN capex_master_asset_type at2 ON at2.id = cr.asset_type
        LEFT JOIN capex_master_asset_group ag ON ag.id = at2.asset_group
        LEFT JOIN capex_budget_type bt ON bt.id = cr.budget_type
@@ -192,7 +229,7 @@ router.get('/all-requests', async (req, res) => {
 
     res.json({ success: true, data: rows, total: rows.length });
   } catch (err) {
-    console.error(err);
+    console.error('Reports all-requests error:', err);
     res.status(500).json({ success: false, message: 'Server error' });
   }
 });

@@ -370,6 +370,172 @@ router.post('/allocations', cfoOrAdmin, async (req, res) => {
   }
 });
 
+// POST /api/superadmin/allocations/bulk-upload - Bulk CSV/Excel upload of budgets (CFO / Finance / Admin)
+router.post('/allocations/bulk-upload', cfoOrAdmin, async (req, res) => {
+  try {
+    const { allocations = [], defaultYear } = req.body;
+    if (!Array.isArray(allocations) || allocations.length === 0) {
+      return res.status(400).json({ success: false, message: 'No budget rows provided for upload.' });
+    }
+
+    const [sbuRows]  = await db.query("SELECT id, sbu_name FROM capex_master_sbu_master WHERE status != 'Delete'").catch(() => db.query("SELECT id, sbu_name FROM capex_master_sbu_master"));
+    const [funRows]  = await db.query("SELECT id, b_func FROM capex_master_broad_function");
+    const [locRows]  = await db.query("SELECT id, loc_code, location FROM capex_master_location");
+    const [agRows]   = await db.query("SELECT id, name FROM capex_master_asset_group");
+    const [atRows]   = await db.query("SELECT id, asset_name, asset_group FROM capex_master_asset_type");
+    const [btRows]   = await db.query("SELECT id, budget_type FROM capex_budget_type");
+
+    const norm = (v) => String(v ?? '').trim().toLowerCase();
+
+    const findMaster = (list, rawVal, keys) => {
+      if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') return null;
+      const v = norm(rawVal);
+      if (/^\d+$/.test(v)) {
+        const byId = list.find(x => String(x.id) === v);
+        if (byId) return byId;
+      }
+      return list.find(x => keys.some(k => norm(x[k]) === v)) ||
+             list.find(x => keys.some(k => norm(x[k]).includes(v) || v.includes(norm(x[k])))) ||
+             null;
+    };
+
+    let created = 0;
+    let updated = 0;
+    const errors = [];
+    const currentYear = Number(defaultYear) || new Date().getFullYear();
+
+    for (let i = 0; i < allocations.length; i++) {
+      const row = allocations[i] || {};
+      const rowNum = i + 2; // 1-indexed + header row
+
+      const rawAmount = String(row.budgeted_amount ?? row.amount ?? '').replace(/[₹,\s]/g, '');
+      const amount = Number(rawAmount);
+      if (rawAmount === '' || isNaN(amount) || amount < 0) {
+        errors.push(`Row ${rowNum}: Invalid amount "${row.budgeted_amount ?? row.amount ?? ''}"`);
+        continue;
+      }
+
+      // Resolve Budget Type (default 1 = CAPEX Budgeted)
+      const rawBt = norm(row.budget_type || 'CAPEX Budgeted');
+      let budgetTypeId = 1;
+      if (rawBt === '3' || rawBt.includes('opex')) budgetTypeId = 3;
+      else if (rawBt === '2' || rawBt.includes('non')) budgetTypeId = 2;
+      else if (rawBt === '4' || rawBt.includes('bulk')) budgetTypeId = 4;
+      else {
+        const btMatch = findMaster(btRows, row.budget_type, ['budget_type']);
+        if (btMatch) budgetTypeId = btMatch.id;
+      }
+
+      // Resolve Asset Type & Asset Group
+      let atMatch = findMaster(atRows, row.asset_type, ['asset_name']);
+      let agMatch = findMaster(agRows, row.asset_group, ['name']);
+      if (!agMatch && atMatch) {
+        agMatch = agRows.find(g => String(g.id) === String(atMatch.asset_group)) || null;
+      }
+      if (!agMatch) {
+        // Default IT if unspecified? Better require valid group or infer 'IT' / 'Non IT'
+        const gNorm = norm(row.asset_group);
+        if (gNorm === 'non it' || gNorm === 'non-it' || gNorm === 'non_it') {
+          agMatch = agRows.find(g => norm(g.name).includes('non')) || agRows[1] || agRows[0];
+        } else if (gNorm === 'it') {
+          agMatch = agRows.find(g => norm(g.name) === 'it') || agRows[0];
+        }
+      }
+      if (!agMatch) {
+        errors.push(`Row ${rowNum}: Unknown Asset Group "${row.asset_group || ''}" (use IT or Non IT)`);
+        continue;
+      }
+
+      const assetGroupId = agMatch.id;
+      const assetTypeId  = atMatch ? atMatch.id : null;
+
+      // Resolve SBU, Broad Function, Location -> Budget Entity
+      let budgetEntityId = row.budget_entity && /^\d+$/.test(String(row.budget_entity).trim())
+        ? Number(row.budget_entity)
+        : null;
+
+      if (!budgetEntityId) {
+        const sbuMatch = findMaster(sbuRows, row.sbu || row.sbu_id, ['sbu_name']);
+        const funMatch = findMaster(funRows, row.broad_function || row.b_func || row.bfun_id, ['b_func']);
+        const locMatch = findMaster(locRows, row.location || row.loc_id || row.loc_code, ['location', 'loc_code']);
+
+        let sbuId = sbuMatch ? sbuMatch.id : (budgetTypeId === 3 ? 11 : null);
+        let funId = funMatch ? funMatch.id : (budgetTypeId === 3 ? 999 : null);
+        let locId = locMatch ? locMatch.id : (budgetTypeId === 3 ? 999 : null);
+
+        if (!sbuId && !funId && !locId) {
+          errors.push(`Row ${rowNum}: Could not match SBU "${row.sbu || ''}", Function "${row.broad_function || row.b_func || ''}", or Location "${row.location || ''}"`);
+          continue;
+        }
+
+        const [existingEnt] = await db.query(
+          `SELECT id FROM capex_budget_entity
+           WHERE COALESCE(sbu_id, 0) = COALESCE(?, 0)
+             AND COALESCE(b_fun_id, 0) = COALESCE(?, 0)
+             AND COALESCE(loc_id, 0) = COALESCE(?, 0)
+             AND status != 'Delete'
+           LIMIT 1`,
+          [sbuId, funId, locId]
+        );
+
+        if (existingEnt.length > 0) {
+          budgetEntityId = existingEnt[0].id;
+        } else {
+          const entityName = `${sbuMatch?.sbu_name || 'ALL'} - ${funMatch?.b_func || 'ALL'} - ${locMatch?.location || 'ALL'}`;
+          const [entRes] = await db.query(
+            "INSERT INTO capex_budget_entity (entity_name, sbu_id, b_fun_id, loc_id, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'Active', NOW(), NOW())",
+            [entityName, sbuId, funId, locId]
+          );
+          budgetEntityId = entRes.insertId;
+        }
+      }
+
+      const rowYear = Number(row.year) || currentYear;
+      const desc    = row.description || row.remarks || '';
+
+      // Upsert check: match active allocation for same entity + group + asset_type + budget_type + year
+      const [existingAlloc] = await db.query(
+        `SELECT id FROM capex_allocation
+         WHERE budget_entity = ?
+           AND asset_group = ?
+           AND COALESCE(asset_type, 0) = COALESCE(?, 0)
+           AND budget_type = ?
+           AND year = ?
+           AND status != 'Delete'
+         LIMIT 1`,
+        [budgetEntityId, assetGroupId, assetTypeId, budgetTypeId, rowYear]
+      );
+
+      if (existingAlloc.length > 0) {
+        await db.query(
+          "UPDATE capex_allocation SET budgeted_amount = ?, description = ?, status = 'Active', updated_at = NOW() WHERE id = ?",
+          [amount, desc, existingAlloc[0].id]
+        );
+        updated++;
+      } else {
+        await db.query(
+          `INSERT INTO capex_allocation (budget_entity, asset_group, asset_type, budget_type, budgeted_amount, year, description, created_by, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Active', NOW(), NOW())`,
+          [budgetEntityId, assetGroupId, assetTypeId, budgetTypeId, amount, rowYear, desc, req.user?.id || null]
+        );
+        created++;
+      }
+    }
+
+    res.json({
+      success: true,
+      created,
+      updated,
+      failed: errors.length,
+      errors,
+      message: `Processed ${created + updated} budget row(s) (${created} created, ${updated} updated${errors.length ? `, ${errors.length} skipped` : ''}).`
+    });
+  } catch (err) {
+    console.error('Bulk allocation upload error:', err);
+    res.status(500).json({ success: false, message: 'Failed to process bulk budget upload.' });
+  }
+});
+
 // PUT /api/superadmin/allocations/:id
 router.put('/allocations/:id', cfoOrAdmin, async (req, res) => {
   try {
@@ -441,9 +607,20 @@ router.get('/masters', cfoOrAdmin, async (req, res) => {
 //  request limits, feature flags).
 // ═══════════════════════════════════════════════════════════════
 
+async function ensureSettingsTable() {
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS system_settings (
+      setting_key VARCHAR(100) PRIMARY KEY,
+      setting_value TEXT,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    )
+  `);
+}
+
 // GET /api/superadmin/settings - fetch system settings (Shared)
 router.get('/settings', cfoOrAdmin, async (req, res) => {
   try {
+    await ensureSettingsTable();
     const [rows] = await db.query('SELECT * FROM system_settings');
     const settings = rows.reduce((acc, row) => {
       acc[row.setting_key] = row.setting_value === 'true' ? true : row.setting_value === 'false' ? false : row.setting_value;
@@ -451,6 +628,7 @@ router.get('/settings', cfoOrAdmin, async (req, res) => {
     }, {});
     res.json({ success: true, settings });
   } catch (err) {
+    console.error('Settings fetch error:', err);
     res.status(500).json({ success: false });
   }
 });
@@ -458,6 +636,7 @@ router.get('/settings', cfoOrAdmin, async (req, res) => {
 // POST /api/superadmin/settings - update a system setting (Shared)
 router.post('/settings', cfoOrAdmin, async (req, res) => {
   try {
+    await ensureSettingsTable();
     const { key, value } = req.body;
     const strValue = String(value);
     await db.query(
@@ -466,25 +645,19 @@ router.post('/settings', cfoOrAdmin, async (req, res) => {
     );
     res.json({ success: true });
   } catch (err) {
+    console.error('Settings save error:', err);
     res.status(500).json({ success: false });
   }
 });
 
-// ─────────────────────────────────────────────────────
-// SUPERADMIN ONLY ROUTES
-// ─────────────────────────────────────────────────────
-
-router.use(superAdminOnly);
-
-
 // ═══════════════════════════════════════════════════════════════
-//  SECTION: WORKFLOW MATRIX
-//  Maps workflow templates to specific SBU/location/request-type
-//  combinations (which approval chain applies to which requester).
+//  SECTION: WORKFLOW MATRIX & ASSET MASTERS (CFO / Finance / Admin / SuperAdmin)
+//  Maps workflow templates to specific SBU/function/asset combinations
+//  and manages Asset Types & Asset Groups.
 // ═══════════════════════════════════════════════════════════════
 
-// GET /api/superadmin/workflow-matrix - List all mappings grouped by matrix_id
-router.get('/workflow-matrix', superAdminOnly, async (req, res) => {
+// GET /api/superadmin/workflow-matrix - List all mappings grouped by matrix_id + owner
+router.get('/workflow-matrix', cfoOrAdmin, async (req, res) => {
   try {
     const [rows] = await db.query(
       `SELECT m.id, CONCAT(m.id, '_', COALESCE(c.broad_function_head, '0')) as unique_id, 
@@ -541,7 +714,7 @@ router.get('/workflow-matrix', superAdminOnly, async (req, res) => {
 });
 
 // GET /api/superadmin/workflow-matrix/:id - single matrix with raw combinations
-router.get('/workflow-matrix/:id', async (req, res) => {
+router.get('/workflow-matrix/:id', cfoOrAdmin, async (req, res) => {
   try {
     const [[matrix]] = await db.query(
       `SELECT m.id, m.asset_group, m.asset_type, m.status,
@@ -600,16 +773,56 @@ router.get('/workflow-matrix/:id', async (req, res) => {
 });
 
 // POST /api/superadmin/workflow-matrix - Save mapping (supports multi-row)
-router.post('/workflow-matrix', async (req, res) => {
+router.post('/workflow-matrix', cfoOrAdmin, async (req, res) => {
   const connection = await db.getConnection();
   await connection.beginTransaction();
   try {
     const { id, asset_group, asset_type, rows, sbu, b_fun, owner_id } = req.body;
-    
-    let matrixId = id;
+    if (!asset_group || !asset_type) {
+      await connection.rollback();
+      return res.status(400).json({ success: false, message: 'Asset Group and Asset Type are required' });
+    }
+
+    // Build SBU Name -> ID lookup so we store canonical SBU IDs (or 'All') in DB
+    const [sbuMaster] = await connection.query("SELECT id, sbu_name FROM capex_master_sbu_master");
+    const sbuNameToId = (sbuMaster || []).reduce((acc, s) => {
+      acc[String(s.sbu_name).trim().toLowerCase()] = String(s.id);
+      acc[String(s.id)] = String(s.id);
+      return acc;
+    }, {});
+    const [funcMaster] = await connection.query("SELECT id, b_func FROM capex_master_broad_function");
+    const funcNameToId = (funcMaster || []).reduce((acc, f) => {
+      acc[String(f.b_func).trim().toLowerCase()] = String(f.id);
+      acc[String(f.id)] = String(f.id);
+      return acc;
+    }, {});
+
+    const normalizeSbu = (val) => {
+      const v = String(val || 'All').trim();
+      if (!v || v.toLowerCase() === 'all') return 'All';
+      return sbuNameToId[v.toLowerCase()] || v;
+    };
+    const normalizeFun = (val) => {
+      const v = String(val || 'All').trim();
+      if (!v || v.toLowerCase() === 'all') return 'All';
+      return funcNameToId[v.toLowerCase()] || v;
+    };
+
+    let matrixId = id ? Number(id) : null;
+    if (!matrixId) {
+      // Reuse existing matrix row for this asset_type if one already exists
+      const [existingMatrix] = await connection.query(
+        "SELECT id FROM capex_budget_determination_matrix WHERE asset_type = ? ORDER BY id ASC LIMIT 1",
+        [asset_type]
+      );
+      if (existingMatrix.length > 0) {
+        matrixId = existingMatrix[0].id;
+      }
+    }
+
     if (matrixId) {
       await connection.query(
-        "UPDATE capex_budget_determination_matrix SET asset_group=?, asset_type=?, updated_at=NOW() WHERE id=?",
+        "UPDATE capex_budget_determination_matrix SET asset_group=?, asset_type=?, status='Active', updated_at=NOW() WHERE id=?",
         [asset_group, asset_type, matrixId]
       );
     } else {
@@ -620,14 +833,15 @@ router.post('/workflow-matrix', async (req, res) => {
       matrixId = mResult.insertId;
     }
 
-    // Clear existing combinations
+    // Clear existing combinations for this matrix before writing fresh set
     await connection.query("DELETE FROM capex_budget_determination_matrix_combination WHERE budget_matrix_id = ?", [matrixId]);
     
     // Multi-row format: rows = [{ sbu: [...], b_fun: [...], owner_id }, ...]
     if (Array.isArray(rows) && rows.length > 0) {
       for (const row of rows) {
-        const sbuArr = Array.isArray(row.sbu) ? row.sbu : [row.sbu || 'All'];
-        const funArr = Array.isArray(row.b_fun) ? row.b_fun : [row.b_fun || 'All'];
+        if (!row.owner_id) continue;
+        const sbuArr = (Array.isArray(row.sbu) ? row.sbu : [row.sbu || 'All']).map(normalizeSbu);
+        const funArr = (Array.isArray(row.b_fun) ? row.b_fun : [row.b_fun || 'All']).map(normalizeFun);
         for (const s of sbuArr) {
           for (const f of funArr) {
             await connection.query(
@@ -637,10 +851,10 @@ router.post('/workflow-matrix', async (req, res) => {
           }
         }
       }
-    } else {
+    } else if (owner_id) {
       // Legacy single-row format
-      const sbuArr = Array.isArray(sbu) ? sbu : [sbu || 'All'];
-      const funArr = Array.isArray(b_fun) ? b_fun : [b_fun || 'All'];
+      const sbuArr = (Array.isArray(sbu) ? sbu : [sbu || 'All']).map(normalizeSbu);
+      const funArr = (Array.isArray(b_fun) ? b_fun : [b_fun || 'All']).map(normalizeFun);
       for (const singleSbu of sbuArr) {
         for (const singleFun of funArr) {
           await connection.query(
@@ -652,18 +866,53 @@ router.post('/workflow-matrix', async (req, res) => {
     }
 
     await connection.commit();
-    res.json({ success: true, message: 'Mapping saved' });
+    res.json({ success: true, id: matrixId, message: 'Mapping saved' });
   } catch (err) {
-    console.error(err);
+    console.error('Workflow matrix save error:', err);
     await connection.rollback();
-    res.status(500).json({ success: false, message: 'Server error' });
+    res.status(500).json({ success: false, message: 'Server error while saving budget mapping' });
   } finally {
     connection.release();
   }
 });
 
+// PUT /api/superadmin/workflow-matrix/:id/owner - Safely reassign owner for a specific rule row without wiping sibling rules
+router.put('/workflow-matrix/:id/owner', cfoOrAdmin, async (req, res) => {
+  try {
+    const { old_owner_id, new_owner_id } = req.body;
+    if (!new_owner_id) {
+      return res.status(400).json({ success: false, message: 'New Budget Owner is required' });
+    }
+    const matrixId = req.params.id;
+    const [existingCombos] = await db.query(
+      "SELECT COUNT(*) as cnt FROM capex_budget_determination_matrix_combination WHERE budget_matrix_id = ?",
+      [matrixId]
+    );
+    if (existingCombos[0].cnt === 0) {
+      await db.query(
+        "INSERT INTO capex_budget_determination_matrix_combination (budget_matrix_id, sbu, b_fun, broad_function_head, created_at, updated_at) VALUES (?, 'All', 'All', ?, NOW(), NOW())",
+        [matrixId, new_owner_id]
+      );
+    } else if (old_owner_id !== undefined && old_owner_id !== null && old_owner_id !== '') {
+      await db.query(
+        "UPDATE capex_budget_determination_matrix_combination SET broad_function_head = ?, updated_at = NOW() WHERE budget_matrix_id = ? AND broad_function_head = ?",
+        [String(new_owner_id), matrixId, String(old_owner_id)]
+      );
+    } else {
+      await db.query(
+        "UPDATE capex_budget_determination_matrix_combination SET broad_function_head = ?, updated_at = NOW() WHERE budget_matrix_id = ? AND (broad_function_head IS NULL OR broad_function_head = '' OR broad_function_head = '0')",
+        [String(new_owner_id), matrixId]
+      );
+    }
+    res.json({ success: true, message: 'Budget owner updated' });
+  } catch (err) {
+    console.error('Update matrix owner error:', err);
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
 // DELETE /api/superadmin/workflow-matrix/:id
-router.delete('/workflow-matrix/:id', async (req, res) => {
+router.delete('/workflow-matrix/:id', cfoOrAdmin, async (req, res) => {
   try {
     await db.query("DELETE FROM capex_budget_determination_matrix_combination WHERE budget_matrix_id = ?", [req.params.id]);
     await db.query("DELETE FROM capex_budget_determination_matrix WHERE id = ?", [req.params.id]);
@@ -680,7 +929,7 @@ router.delete('/workflow-matrix/:id', async (req, res) => {
 // ═══════════════════════════════════════════════════════════════
 
 // GET /api/superadmin/broad-functions - list all broad functions
-router.get('/broad-functions', async (req, res) => {
+router.get('/broad-functions', cfoOrAdmin, async (req, res) => {
   try {
     const { search = '', page = 1, limit = 50, all = false } = req.query;
     let query = "SELECT id, b_func as name, status FROM capex_master_broad_function WHERE 1=1";
@@ -718,51 +967,112 @@ router.get('/broad-functions', async (req, res) => {
   }
 });
 
-// GET /api/superadmin/asset-types - list all asset types with details
-router.get('/asset-types', async (req, res) => {
+// GET /api/superadmin/asset-types - list all asset types with details (supports optional search & pagination)
+router.get('/asset-types', cfoOrAdmin, async (req, res) => {
   try {
-    const [rows] = await db.query(`
-      SELECT at.id, at.asset_name as name, at.asset_group as group_id, ag.name as group_name, at.status
+    const { search = '', page, limit } = req.query;
+    let where = 'WHERE 1=1';
+    const params = [];
+    if (search) {
+      where += ' AND (at.asset_name LIKE ? OR ag.name LIKE ?)';
+      params.push(`%${search}%`, `%${search}%`);
+    }
+
+    const baseSql = `
       FROM capex_master_asset_type at
       LEFT JOIN capex_master_asset_group ag ON ag.id = at.asset_group
+      ${where}
+    `;
+    const [[{ total }]] = await db.query(`SELECT COUNT(*) as total ${baseSql}`, params);
+
+    let dataSql = `
+      SELECT at.id, at.asset_name as name, at.asset_name, at.asset_group as group_id, at.asset_group,
+             ag.name as group_name, at.sap_asset_class, at.status
+      ${baseSql}
       ORDER BY ag.name, at.asset_name
-    `);
-    res.json({ success: true, data: rows });
+    `;
+    const dataParams = [...params];
+    if (page && limit) {
+      const offset = (Number(page) - 1) * Number(limit);
+      dataSql += ' LIMIT ? OFFSET ?';
+      dataParams.push(Number(limit), offset);
+    }
+
+    const [rows] = await db.query(dataSql, dataParams);
+    res.json({ success: true, data: rows, total });
   } catch (err) {
-     res.status(500).json({ success: false, message: 'Server error' });
+    console.error('Asset types fetch error:', err);
+    res.status(500).json({ success: false, message: 'Server error' });
   }
 });
 
-// POST /api/superadmin/asset-types
-router.post('/asset-types', async (req, res) => {
+// GET /api/superadmin/asset-types/:id
+router.get('/asset-types/:id', cfoOrAdmin, async (req, res) => {
   try {
-    const { name, group_id, status = 'Active' } = req.body;
-    const [result] = await db.query(
-      "INSERT INTO capex_master_asset_type (asset_name, asset_group, status, created_at, updated_at) VALUES (?, ?, ?, NOW(), NOW())",
-      [name, group_id, status]
+    const [rows] = await db.query(
+      'SELECT *, asset_name as name, asset_group as group_id FROM capex_master_asset_type WHERE id = ?',
+      [req.params.id]
     );
-    res.json({ success: true, id: result.insertId, message: 'Asset type created' });
+    if (!rows.length) return res.status(404).json({ success: false, message: 'Not found' });
+    res.json({ success: true, data: rows[0] });
+  } catch (err) { res.status(500).json({ success: false, message: 'Server error' }); }
+});
+
+// POST /api/superadmin/asset-types
+router.post('/asset-types', cfoOrAdmin, async (req, res) => {
+  try {
+    const assetName = (req.body.asset_name || req.body.name || '').trim();
+    const groupId   = req.body.asset_group || req.body.group_id;
+    const status    = req.body.status || 'Active';
+    const sapClass  = req.body.sap_asset_class || null;
+
+    if (!assetName || !groupId) {
+      return res.status(400).json({ success: false, message: 'Asset Group and Asset Type Name are required' });
+    }
+
+    const [result] = await db.query(
+      "INSERT INTO capex_master_asset_type (asset_name, asset_group, sap_asset_class, status, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NOW(), NOW())",
+      [assetName, groupId, sapClass, status, req.user?.id || null]
+    );
+    res.status(201).json({ success: true, id: result.insertId, message: 'Asset type created' });
   } catch (err) {
-    res.status(500).json({ success: false, message: 'Server error' });
+    console.error('Create asset type error:', err);
+    res.status(500).json({ success: false, message: 'Server error while creating asset type' });
   }
 });
 
 // PUT /api/superadmin/asset-types/:id
-router.put('/asset-types/:id', async (req, res) => {
+router.put('/asset-types/:id', cfoOrAdmin, async (req, res) => {
   try {
-    const { name, group_id, status } = req.body;
-    await db.query(
-      "UPDATE capex_master_asset_type SET asset_name=?, asset_group=?, status=?, updated_at=NOW() WHERE id=?",
-      [name, group_id, status, req.params.id]
-    );
+    const assetName = (req.body.asset_name || req.body.name || '').trim();
+    const groupId   = req.body.asset_group || req.body.group_id;
+    const status    = req.body.status || 'Active';
+    const sapClass  = req.body.sap_asset_class !== undefined ? (req.body.sap_asset_class || null) : undefined;
+
+    if (!assetName || !groupId) {
+      return res.status(400).json({ success: false, message: 'Asset Group and Asset Type Name are required' });
+    }
+
+    if (sapClass !== undefined) {
+      await db.query(
+        "UPDATE capex_master_asset_type SET asset_name=?, asset_group=?, sap_asset_class=?, status=?, updated_at=NOW() WHERE id=?",
+        [assetName, groupId, sapClass, status, req.params.id]
+      );
+    } else {
+      await db.query(
+        "UPDATE capex_master_asset_type SET asset_name=?, asset_group=?, status=?, updated_at=NOW() WHERE id=?",
+        [assetName, groupId, status, req.params.id]
+      );
+    }
     res.json({ success: true, message: 'Asset type updated' });
   } catch (err) {
-    res.status(500).json({ success: false, message: 'Server error' });
+    console.error('Update asset type error:', err);
+    res.status(500).json({ success: false, message: 'Server error while updating asset type' });
   }
 });
 
 // DELETE /api/superadmin/asset-types/:id
-router.delete('/asset-types/:id', async (req, res) => {
+router.delete('/asset-types/:id', cfoOrAdmin, async (req, res) => {
   try {
     // Check if used in matrix
     const [usage] = await db.query("SELECT id FROM capex_budget_determination_matrix WHERE asset_type = ?", [req.params.id]);
@@ -777,18 +1087,139 @@ router.delete('/asset-types/:id', async (req, res) => {
 
 
 // ═══════════════════════════════════════════════════════════════
-//  SECTION: ASSET GROUPS (read)
+//  SECTION: ASSET GROUPS (read & write)
 // ═══════════════════════════════════════════════════════════════
 
 // GET /api/superadmin/asset-groups
-router.get('/asset-groups', async (req, res) => {
+router.get('/asset-groups', cfoOrAdmin, async (req, res) => {
   try {
-    const [rows] = await db.query("SELECT id, name FROM capex_master_asset_group ORDER BY name");
-    res.json({ success: true, data: rows });
+    const { search = '' } = req.query;
+    let sql = "SELECT id, name, status FROM capex_master_asset_group";
+    const params = [];
+    if (search) {
+      sql += " WHERE name LIKE ?";
+      params.push(`%${search}%`);
+    }
+    sql += " ORDER BY name";
+    const [rows] = await db.query(sql, params);
+    res.json({ success: true, data: rows, total: rows.length });
   } catch (err) {
     res.status(500).json({ success: false, message: 'Server error' });
   }
 });
+
+// GET /api/superadmin/asset-groups/:id
+router.get('/asset-groups/:id', cfoOrAdmin, async (req, res) => {
+  try {
+    const [rows] = await db.query('SELECT * FROM capex_master_asset_group WHERE id = ?', [req.params.id]);
+    if (!rows.length) return res.status(404).json({ success: false, message: 'Not found' });
+    res.json({ success: true, data: rows[0] });
+  } catch (err) { res.status(500).json({ success: false, message: 'Server error' }); }
+});
+
+// POST /api/superadmin/asset-groups
+router.post('/asset-groups', cfoOrAdmin, async (req, res) => {
+  try {
+    const name = (req.body.name || '').trim();
+    const status = req.body.status || 'Active';
+    if (!name) return res.status(400).json({ success: false, message: 'Asset Group Name is required' });
+    const [result] = await db.query(
+      "INSERT INTO capex_master_asset_group (name, status, created_by, created_at, updated_at) VALUES (?, ?, ?, NOW(), NOW())",
+      [name, status, req.user?.id || null]
+    );
+    res.status(201).json({ success: true, id: result.insertId, message: 'Asset group created' });
+  } catch (err) {
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+// PUT /api/superadmin/asset-groups/:id
+router.put('/asset-groups/:id', cfoOrAdmin, async (req, res) => {
+  try {
+    const name = (req.body.name || '').trim();
+    const status = req.body.status || 'Active';
+    if (!name) return res.status(400).json({ success: false, message: 'Asset Group Name is required' });
+    await db.query(
+      "UPDATE capex_master_asset_group SET name=?, status=?, updated_at=NOW() WHERE id=?",
+      [name, status, req.params.id]
+    );
+    res.json({ success: true, message: 'Asset group updated' });
+  } catch (err) {
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+// DELETE /api/superadmin/asset-groups/:id
+router.delete('/asset-groups/:id', cfoOrAdmin, async (req, res) => {
+  try {
+    await db.query("DELETE FROM capex_master_asset_group WHERE id = ?", [req.params.id]);
+    res.json({ success: true, message: 'Asset group deleted' });
+  } catch (err) {
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+// GET /api/superadmin/broad-function-heads - management & lookup of dynamic budget owners (readable by cfoOrAdmin for Budget Mapping)
+router.get('/broad-function-heads', cfoOrAdmin, async (req, res) => {
+  try {
+    const { filter = '' } = req.query;
+    let where = 'WHERE 1=1';
+    const params = [];
+
+    if (filter === 'IT_USER') {
+      where += " AND bfh.head LIKE '%IT%' AND bfh.head NOT LIKE '%Reviewer%'";
+    } else if (filter === 'LOC_USER') {
+      where += " AND bfh.head LIKE '%Location%'";
+    } else if (filter === 'PS_USER') {
+      where += " AND bfh.head LIKE '%PS_ADMIN%'";
+    } else if (filter === 'IT_REVIEW') {
+      where += " AND bfh.head LIKE '%Reviewer%'";
+    } else if (filter === 'BH') {
+      where += " AND bfh.head != 'budget_owner'";
+    } else if (filter === 'ADMIN') {
+      where += " AND (bfh.head LIKE '%Admin%' OR bfh.head LIKE '%Accountant%' OR bfh.head LIKE '%Finance%') AND bfh.head NOT LIKE '%PS_ADMIN%'";
+    }
+
+    const [rows] = await db.query(
+      `SELECT bfh.id, bfh.head, bfh.sbu_id, bfh.bfun_id, bfh.emp_no, bfh.budget_owner, bfh.created_by,
+              DATE_FORMAT(bfh.created_at, '%Y-%m-%d %H:%i:%s') as created_at,
+              DATE_FORMAT(bfh.updated_at, '%Y-%m-%d %H:%i:%s') as updated_at,
+              me.name as emp_name
+       FROM capex_master_broad_function_head bfh
+       LEFT JOIN (SELECT emp_no, MAX(name) as name FROM capex_master_employee GROUP BY emp_no) me ON me.emp_no = bfh.emp_no
+       ${where}
+       ORDER BY bfh.id ASC`,
+      params
+    );
+
+    const [allSbus]  = await db.query("SELECT id, sbu_name FROM capex_master_sbu_master");
+    const [allFuncs] = await db.query("SELECT id, b_func FROM capex_master_broad_function");
+    const sbuMap  = (allSbus || []).reduce((acc, s) => ({ ...acc, [String(s.id)]: s.sbu_name }), {});
+    const funcMap = (allFuncs || []).reduce((acc, f) => ({ ...acc, [String(f.id)]: f.b_func }), {});
+
+    const resolvedRows = rows.map(row => {
+      const sbu_id  = row.sbu_id === null || row.sbu_id === undefined ? '' : String(row.sbu_id);
+      const bfun_id = row.bfun_id === null || row.bfun_id === undefined ? '' : String(row.bfun_id);
+      return {
+        ...row,
+        sbu_id: sbu_id || 'NULL',
+        bfun_id: bfun_id || 'NULL',
+        sbu_name: sbu_id ? (sbu_id === 'All' ? 'All' : sbu_id.split(',').map(id => sbuMap[id.trim()] || id).join(', ')) : '—',
+        b_func: bfun_id ? (bfun_id === 'All' ? 'All' : bfun_id.split(',').map(id => funcMap[id.trim()] || id).join(', ')) : '—'
+      };
+    });
+
+    res.json({ success: true, data: resolvedRows, total: resolvedRows.length });
+  } catch (err) {
+    console.error('BroadFunctionHead Error:', err);
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+// ─────────────────────────────────────────────────────
+// SUPERADMIN ONLY ROUTES BELOW THIS LINE
+// ─────────────────────────────────────────────────────
+router.use(superAdminOnly);
 
 // GET /api/superadmin/budget-owners-legacy - list legacy budget owners
 router.get('/budget-owners-legacy', async (req, res) => {
@@ -865,68 +1296,6 @@ router.delete('/manage-users/:userId', async (req, res) => {
   } catch (err) { res.status(500).json({ success: false }); }
 });
 
-
-// GET /api/superadmin/broad-function-heads - management of dynamic budget owners
-router.get('/broad-function-heads', async (req, res) => {
-  try {
-    const { filter = '' } = req.query;
-    let where = 'WHERE 1=1';
-    const params = [];
-
-    if (filter === 'IT_USER') {
-      where += " AND bfh.head LIKE '%IT%' AND bfh.head NOT LIKE '%Reviewer%'";
-    } else if (filter === 'LOC_USER') {
-      where += " AND bfh.head LIKE '%Location%'";
-    } else if (filter === 'PS_USER') {
-      where += " AND bfh.head LIKE '%PS_ADMIN%'";
-    } else if (filter === 'IT_REVIEW') {
-      where += " AND bfh.head LIKE '%Reviewer%'";
-    } else if (filter === 'BH') {
-      where += " AND bfh.head != 'budget_owner'";
-    } else if (filter === 'ADMIN') {
-      where += " AND (bfh.head LIKE '%Admin%' OR bfh.head LIKE '%Accountant%' OR bfh.head LIKE '%Finance%') AND bfh.head NOT LIKE '%PS_ADMIN%'";
-    }
-
-    const [rows] = await db.query(
-      `SELECT bfh.id, bfh.head, bfh.sbu_id, bfh.bfun_id, bfh.emp_no, bfh.budget_owner, bfh.created_by,
-              DATE_FORMAT(bfh.created_at, '%Y-%m-%d %H:%i:%s') as created_at,
-              DATE_FORMAT(bfh.updated_at, '%Y-%m-%d %H:%i:%s') as updated_at,
-              me.name as emp_name
-       FROM capex_master_broad_function_head bfh
-       LEFT JOIN capex_master_employee me ON me.emp_no = bfh.emp_no
-       ${where}
-       ORDER BY bfh.id ASC`,
-      params
-    );
-
-    // FETCH ALL MASTERS FOR NAME RESOLUTION (handles comma separated IDs)
-    const [allSbus] = await db.query("SELECT id, sbu_name FROM capex_master_sbu_master");
-    const [allFuncs] = await db.query("SELECT id, b_func FROM capex_master_broad_function");
-    const [allLocs] = await db.query("SELECT id, location FROM capex_master_location");
-    
-    const sbuMap = (allSbus || []).reduce((acc, s) => ({ ...acc, [String(s.id)]: s.sbu_name }), {});
-    const funcMap = (allFuncs || []).reduce((acc, f) => ({ ...acc, [String(f.id)]: f.b_func }), {});
-    const locMap = (allLocs || []).reduce((acc, l) => ({ ...acc, [String(l.id)]: l.location }), {});
-
-    const resolvedRows = rows.map(row => {
-      const sbu_id = row.sbu_id === null || row.sbu_id === undefined ? '' : String(row.sbu_id);
-      const bfun_id = row.bfun_id === null || row.bfun_id === undefined ? '' : String(row.bfun_id);
-
-      return {
-        ...row,
-        sbu_id: sbu_id || 'NULL',
-        bfun_id: bfun_id || 'NULL',
-        sbu_name: sbu_id ? (sbu_id === 'All' ? 'All' : sbu_id.split(',').map(id => sbuMap[id.trim()] || id).join(', ')) : '—',
-        b_func: bfun_id ? (bfun_id === 'All' ? 'All' : bfun_id.split(',').map(id => funcMap[id.trim()] || id).join(', ')) : '—'
-      };
-    });
-
-    res.json({ success: true, data: resolvedRows });
-  } catch (err) {
-    console.error('BroadFunctionHead Error:', err);
-    res.status(500).json({ success: false, message: 'Server error' });
-  }
-});
 
 // POST /api/superadmin/broad-function-heads - create new mapping
 router.post('/broad-function-heads', async (req, res) => {
@@ -1865,49 +2234,6 @@ router.delete('/broad-functions/:id', async (req, res) => {
 });
 
 
-// ═══════════════════════════════════════════════════════════════
-//  SECTION: ASSET GROUPS (write)
-//  CRUD for asset-group master records.
-// ═══════════════════════════════════════════════════════════════
-
-// POST /api/superadmin/asset-groups
-router.post('/asset-groups', async (req, res) => {
-  try {
-    const { name, status = 'Active' } = req.body;
-    await db.query(
-      "INSERT INTO capex_master_asset_group (name, status, created_at, updated_at) VALUES (?, ?, NOW(), NOW())",
-      [name, status]
-    );
-    res.status(201).json({ success: true, message: 'Asset group created' });
-  } catch (err) {
-    res.status(500).json({ success: false, message: 'Server error' });
-  }
-});
-
-// PUT /api/superadmin/asset-groups/:id
-router.put('/asset-groups/:id', async (req, res) => {
-  try {
-    const { name, status } = req.body;
-    await db.query(
-      "UPDATE capex_master_asset_group SET name=?, status=?, updated_at=NOW() WHERE id=?",
-      [name, status, req.params.id]
-    );
-    res.json({ success: true, message: 'Asset group updated' });
-  } catch (err) {
-    res.status(500).json({ success: false, message: 'Server error' });
-  }
-});
-
-// DELETE /api/superadmin/asset-groups/:id
-router.delete('/asset-groups/:id', async (req, res) => {
-  try {
-    await db.query("DELETE FROM capex_master_asset_group WHERE id = ?", [req.params.id]);
-    res.json({ success: true, message: 'Asset group deleted' });
-  } catch (err) {
-    res.status(500).json({ success: false, message: 'Server error' });
-  }
-});
-
 // GET /api/superadmin/accountants - dedicated management for capex_accountant table
 router.get('/accountants', async (req, res) => {
   try {
@@ -2046,7 +2372,7 @@ router.get('/locations/:id', async (req, res) => {
 // GET /api/superadmin/sbus/:id
 router.get('/sbus/:id', async (req, res) => {
   try {
-    const [rows] = await db.query('SELECT * FROM capex_master_sbu_master WHERE id = ?', [req.params.id]);
+    const [rows] = await db.query('SELECT *, sbu_name as name FROM capex_master_sbu_master WHERE id = ?', [req.params.id]);
     if (!rows.length) return res.status(404).json({ success: false, message: 'Not found' });
     res.json({ success: true, data: rows[0] });
   } catch (err) { res.status(500).json({ success: false, message: 'Server error' }); }
@@ -2055,25 +2381,7 @@ router.get('/sbus/:id', async (req, res) => {
 // GET /api/superadmin/broad-functions/:id
 router.get('/broad-functions/:id', async (req, res) => {
   try {
-    const [rows] = await db.query('SELECT * FROM capex_master_broad_function WHERE id = ?', [req.params.id]);
-    if (!rows.length) return res.status(404).json({ success: false, message: 'Not found' });
-    res.json({ success: true, data: rows[0] });
-  } catch (err) { res.status(500).json({ success: false, message: 'Server error' }); }
-});
-
-// GET /api/superadmin/asset-groups/:id
-router.get('/asset-groups/:id', async (req, res) => {
-  try {
-    const [rows] = await db.query('SELECT * FROM capex_master_asset_group WHERE id = ?', [req.params.id]);
-    if (!rows.length) return res.status(404).json({ success: false, message: 'Not found' });
-    res.json({ success: true, data: rows[0] });
-  } catch (err) { res.status(500).json({ success: false, message: 'Server error' }); }
-});
-
-// GET /api/superadmin/asset-types/:id
-router.get('/asset-types/:id', async (req, res) => {
-  try {
-    const [rows] = await db.query('SELECT * FROM capex_master_asset_type WHERE id = ?', [req.params.id]);
+    const [rows] = await db.query('SELECT *, b_func as name FROM capex_master_broad_function WHERE id = ?', [req.params.id]);
     if (!rows.length) return res.status(404).json({ success: false, message: 'Not found' });
     res.json({ success: true, data: rows[0] });
   } catch (err) { res.status(500).json({ success: false, message: 'Server error' }); }
@@ -2082,7 +2390,10 @@ router.get('/asset-types/:id', async (req, res) => {
 // GET /api/superadmin/accountants/:id
 router.get('/accountants/:id', async (req, res) => {
   try {
-    const [rows] = await db.query('SELECT * FROM capex_accountant WHERE id = ?', [req.params.id]);
+    const [rows] = await db.query(
+      'SELECT *, employee_no as emp_no, sbu as sbu_id, location_id as loc_id, status as budget_owner FROM capex_accountant WHERE id = ?',
+      [req.params.id]
+    );
     if (!rows.length) return res.status(404).json({ success: false, message: 'Not found' });
     res.json({ success: true, data: rows[0] });
   } catch (err) { res.status(500).json({ success: false, message: 'Server error' }); }

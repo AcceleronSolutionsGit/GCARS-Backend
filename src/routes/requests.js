@@ -171,17 +171,52 @@ async function determineSpecificApprover(requestId, roleKey) {
   if (roleKey === 'budget_owner') {
     const assetName = (request.asset_name || '').toLowerCase();
     
-    // a. Check Workflow Matrix for explicit overrides based on Asset and SBU
+    // a. Check Workflow Matrix for explicit overrides based on Asset, SBU, and Broad Function
+    const sbuIdStr  = request.sbu_id ? String(request.sbu_id) : '';
+    const sbuName   = request.requester_sbu || '';
+    const bfunIdStr = request.requester_bfun_id ? String(request.requester_bfun_id) : '';
+    const bfunName  = request.requester_bfun || '';
+
     const [matrixMatch] = await db.query(`
       SELECT bfh.emp_no
       FROM capex_budget_determination_matrix m
       JOIN capex_budget_determination_matrix_combination c ON c.budget_matrix_id = m.id
       JOIN capex_master_broad_function_head bfh ON bfh.id = c.broad_function_head
-      WHERE (m.asset_type = ? OR m.asset_group = ?)
-        AND (c.sbu = ? OR c.sbu = 'All')
-        AND (c.b_fun = ? OR c.b_fun = 'All')
+      WHERE m.status = 'Active'
+        AND bfh.budget_owner = 'Active'
+        AND (
+          m.asset_type = ?
+          OR ((m.asset_type IS NULL OR m.asset_type = 0) AND m.asset_group = ?)
+        )
+        AND (
+          c.sbu = 'All'
+          OR c.sbu IS NULL
+          OR c.sbu = ''
+          OR (? != '' AND FIND_IN_SET(?, REPLACE(c.sbu, ', ', ',')) > 0)
+          OR (? != '' AND LOWER(c.sbu) = LOWER(?))
+        )
+        AND (
+          c.b_fun = 'All'
+          OR c.b_fun IS NULL
+          OR c.b_fun = ''
+          OR (? != '' AND FIND_IN_SET(?, REPLACE(c.b_fun, ', ', ',')) > 0)
+          OR (? != '' AND LOWER(c.b_fun) = LOWER(?))
+        )
+      ORDER BY
+        (m.asset_type = ?) DESC,
+        (c.sbu != 'All' AND c.sbu IS NOT NULL AND c.sbu != '') DESC,
+        (c.b_fun != 'All' AND c.b_fun IS NOT NULL AND c.b_fun != '') DESC,
+        m.id DESC
       LIMIT 1
-    `, [request.asset_type || 0, request.group_id || 0, request.requester_sbu || 'All', request.requester_bfun || 'All']);
+    `, [
+      request.asset_type || 0,
+      request.group_id || 0,
+      sbuIdStr, sbuIdStr,
+      sbuName, sbuName,
+      bfunIdStr, bfunIdStr,
+      bfunName, bfunName,
+      request.asset_type || 0
+    ]);
 
     if (matrixMatch && matrixMatch.length > 0) {
       return matrixMatch[0].emp_no;
@@ -600,24 +635,44 @@ router.get('/:id', async (req, res) => {
 // POST /api/requests - create new request
 router.post('/', upload.array('attachments', 10), async (req, res) => {
   try {
-    const {
+    let {
       asset_type, budget_allocation_id, expected_date, procurement,
       asset_name, asset_description, asset_justification, asset_quantity,
       amount_ext_gst, budget_type, request_type, costcentre,
       vender_name1, sap_vender_code1, vender_name2, sap_vender_code2,
       vender_name3, sap_vender_code3, vender_name4, sap_vender_code4,
-      manufacturer, items = [], sbu, location
+      manufacturer, items = [], sbu, location, allow_non_budgeted
     } = req.body;
 
-    let final_budget_allocation_id = budget_allocation_id;
-
-    if (!asset_name || !asset_type || !expected_date || !procurement || amount_ext_gst === undefined) {
-      return res.status(400).json({ success: false, message: 'Required fields are missing' });
+    // Parse multi-asset items upfront so summary fields can be derived if omitted
+    let parsedItems = [];
+    if (items) {
+      if (typeof items === 'string') {
+        try { parsedItems = JSON.parse(items); } catch (e) { parsedItems = []; }
+      } else if (Array.isArray(items)) {
+        parsedItems = items;
+      }
     }
 
-    const qCheck = await checkQuarterlyBudget(final_budget_allocation_id, amount_ext_gst);
-    if (!qCheck.allowed) {
-      return res.status(400).json({ success: false, message: qCheck.message });
+    if (Array.isArray(parsedItems) && parsedItems.length > 0) {
+      if (!asset_type) asset_type = parsedItems[0].asset_type;
+      if (!asset_name) asset_name = parsedItems.map(i => i.asset_name).filter(Boolean).join(', ');
+      if (!asset_description) asset_description = parsedItems.map(i => i.asset_description).filter(Boolean).join('; ');
+      if (!manufacturer) manufacturer = parsedItems[0].manufacturer || '';
+      if (!amount_ext_gst || Number(amount_ext_gst) === 0) {
+        amount_ext_gst = parsedItems.reduce((sum, i) => sum + Number(i.amount_ext_gst || 0), 0);
+      }
+      if (!asset_quantity) {
+        asset_quantity = parsedItems.reduce((sum, i) => sum + Number(i.asset_quantity || 1), 0);
+      }
+    }
+
+    if (!procurement) procurement = 'new';
+
+    let final_budget_allocation_id = budget_allocation_id || null;
+
+    if (!asset_name || !asset_type || !expected_date || amount_ext_gst === undefined || amount_ext_gst === '') {
+      return res.status(400).json({ success: false, message: 'Required fields are missing (Asset Name, Asset Type, Expected Date, and Amount)' });
     }
 
     const amountVal = Number(amount_ext_gst);
@@ -631,36 +686,58 @@ router.post('/', upload.array('attachments', 10), async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid expected date' });
     }
 
+    // Auto-determine request_type from budget_type if needed
+    if (Number(budget_type) === 3 && (!request_type || request_type === 'CAPEX')) {
+      request_type = 'OPEX';
+    }
+
+    const isPrivileged = ['admin', 'superadmin', 'super_admin', 'cfo', 'finance'].includes(req.user.user_type) ||
+                         req.user.roles?.some(r => ['admin', 'superadmin', 'super_admin', 'cfo', 'finance', 'finance_admin'].includes(r));
+
     const [empRows] = await db.query('SELECT sbu_id, b_func_id, location_id FROM capex_master_employee WHERE emp_no = ?', [req.user.emp_no]);
     if (empRows.length > 0) {
       const { sbu_id, b_func_id, location_id } = empRows[0];
-      
-      if (!final_budget_allocation_id) {
+
+      if (!final_budget_allocation_id && Number(budget_type) !== 2) {
         const [allocRows] = await db.query(
           `SELECT ca.id FROM capex_allocation ca 
            JOIN capex_budget_entity be ON be.id = ca.budget_entity 
            WHERE (be.sbu_id = ? OR be.sbu_id IS NULL) 
              AND (be.b_fun_id = ? OR be.b_fun_id IS NULL) 
              AND (be.loc_id = ? OR be.loc_id IS NULL)
-             AND ca.budget_type = ? AND ca.status = 'Active'
-           ORDER BY (be.sbu_id IS NOT NULL) DESC, (be.b_fun_id IS NOT NULL) DESC, (be.loc_id IS NOT NULL) DESC LIMIT 1`,
-          [sbu_id, b_func_id, location_id, budget_type]
+             AND (? IS NULL OR ca.budget_type = ?)
+             AND ca.status = 'Active'
+           ORDER BY (ca.asset_type = ?) DESC, (be.sbu_id IS NOT NULL) DESC, (be.b_fun_id IS NOT NULL) DESC, (be.loc_id IS NOT NULL) DESC LIMIT 1`,
+          [sbu_id, b_func_id, location_id, budget_type || null, budget_type || null, asset_type]
         );
         if (allocRows.length > 0) {
           final_budget_allocation_id = allocRows[0].id;
         }
       }
 
-      if (final_budget_allocation_id) {
+      if (final_budget_allocation_id && !isPrivileged) {
         const [allocRows] = await db.query(
           `SELECT ca.id FROM capex_allocation ca 
            JOIN capex_budget_entity be ON be.id = ca.budget_entity 
            WHERE ca.id = ? AND (be.sbu_id = ? OR be.sbu_id IS NULL) AND (be.b_fun_id = ? OR be.b_fun_id IS NULL) AND (be.loc_id = ? OR be.loc_id IS NULL)`,
           [final_budget_allocation_id, sbu_id, b_func_id, location_id]
         );
-        const isAdmin = ['admin', 'superadmin', 'super_admin'].includes(req.user.user_type) || req.user.roles?.some(r => ['admin', 'superadmin', 'super_admin'].includes(r));
-        if (!isAdmin && allocRows.length === 0) {
+        if (allocRows.length === 0) {
           return res.status(403).json({ success: false, message: 'Invalid budget allocation selected for your department.' });
+        }
+      }
+    }
+
+    // Run quarterly budget check only when a budgeted allocation is linked and not explicitly Non-Budgeted (id=2)
+    if (final_budget_allocation_id && Number(budget_type) !== 2) {
+      const qCheck = await checkQuarterlyBudget(final_budget_allocation_id, amountVal);
+      if (!qCheck.allowed) {
+        if (String(allow_non_budgeted) === '1') {
+          // User explicitly confirmed switching over-budget CAPEX request to Non-Budgeted
+          if (Number(budget_type) === 1 || !budget_type) budget_type = 2;
+          final_budget_allocation_id = null;
+        } else {
+          return res.status(400).json({ success: false, message: qCheck.message });
         }
       }
     }
@@ -719,32 +796,26 @@ router.post('/', upload.array('attachments', 10), async (req, res) => {
     const requestId = result.insertId;
 
     // Handle Multi-Asset Items
-    let isMulti = 0;
-    if (items && typeof items === 'string') {
+    if (Array.isArray(parsedItems) && parsedItems.length > 0) {
       try {
-        const itemArray = JSON.parse(items);
-        if (Array.isArray(itemArray) && itemArray.length > 0) {
-           isMulti = 1;
-           const values = itemArray.map(it => [
-              requestId, 
-              it.asset_type || null, 
-              it.asset_name || asset_name, 
-              it.asset_description || asset_description, 
-              it.asset_quantity || 1, 
-              it.amount_ext_gst || amount_ext_gst, 
-              it.procurement || procurement
-           ]);
-           await db.query(
-             `INSERT INTO capex_request_items 
-              (capex_request_id, asset_type, asset_name, asset_description, asset_quantity, amount_ext_gst, procurement)
-              VALUES ?`, 
-             [values]
-           );
-           // Also update the is_multi_asset flag
-           await db.query("UPDATE capex_request SET is_multi_asset = 1 WHERE id = ?", [requestId]);
-        }
+        const values = parsedItems.map(it => [
+          requestId,
+          it.asset_type || asset_type || null,
+          it.asset_name || asset_name,
+          it.asset_description || asset_description || null,
+          it.asset_quantity || 1,
+          it.amount_ext_gst || amount_ext_gst,
+          it.procurement || procurement
+        ]);
+        await db.query(
+          `INSERT INTO capex_request_items 
+           (capex_request_id, asset_type, asset_name, asset_description, asset_quantity, amount_ext_gst, procurement)
+           VALUES ?`,
+          [values]
+        );
+        await db.query("UPDATE capex_request SET is_multi_asset = 1 WHERE id = ?", [requestId]);
       } catch (e) {
-        console.error('Failed to parse items JSON:', e);
+        console.error('Failed to insert multi-asset items:', e);
       }
     }
 
@@ -873,9 +944,10 @@ router.post('/:id/approve', async (req, res) => {
     }
 
     if (approveLevel === 'finance') {
-       if (req.body.budget_type_id) {
-         updateFields.push(`budget_type_id = ?`);
-         updateParams.push(req.body.budget_type_id);
+       const newBudgetType = req.body.budget_type ?? req.body.budget_type_id;
+       if (newBudgetType) {
+         updateFields.push(`budget_type = ?`);
+         updateParams.push(newBudgetType);
        }
 
        if (req.body.asset_type) {
@@ -908,8 +980,8 @@ router.post('/:id/approve', async (req, res) => {
           const randomPart = Math.floor(10000000 + Math.random() * 90000000); // 8 digits
           assetNo = `${prefix}${randomPart}`;
        }
-       updateFields.push(`asset_no = ?`);
-       updateParams.push(assetNo);
+       updateFields.push(`asset_no = ?`, `asset_generate_status = ?`);
+       updateParams.push(assetNo, 'Generated');
     }
 
     const isFinal = nextLevel === 'Approved';
@@ -1040,10 +1112,11 @@ router.patch('/:id', async (req, res) => {
       }
     }
 
-    if (budget_type_id !== undefined) {
-      updateFields.push('budget_type_id = ?');
-      updateParams.push(budget_type_id);
-      logNote.push(`Budget type ID updated to ${budget_type_id}`);
+    const incomingBudgetType = req.body.budget_type ?? budget_type_id;
+    if (incomingBudgetType !== undefined && incomingBudgetType !== '') {
+      updateFields.push('budget_type = ?');
+      updateParams.push(incomingBudgetType);
+      logNote.push(`Budget type ID updated to ${incomingBudgetType}`);
     }
 
     if (asset_no !== undefined) {

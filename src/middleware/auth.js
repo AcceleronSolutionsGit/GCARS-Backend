@@ -110,15 +110,18 @@ const adminOrSuperAdmin = (req, res, next) => {
  * @param {import('express').NextFunction} next
  */
 const cfoOrAdmin = (req, res, next) => {
-  const ADMIN_TYPES  = ['admin', 'superadmin', 'super_admin'];
-  const isCFO        = req.user?.roles?.includes('cfo');
-  const isAdmin      = ADMIN_TYPES.includes(req.user?.user_type) ||
-                       req.user?.roles?.some(r => ADMIN_TYPES.includes(r));
+  const ADMIN_TYPES   = ['admin', 'superadmin', 'super_admin'];
+  const FINANCE_TYPES = ['cfo', 'finance', 'finance_admin', 'finance_user', 'accountant'];
+
+  const isAdmin       = ADMIN_TYPES.includes(req.user?.user_type) ||
+                        req.user?.roles?.some(r => ADMIN_TYPES.includes(r));
+  const isFinanceOrCFO = FINANCE_TYPES.includes(req.user?.user_type) ||
+                         req.user?.roles?.some(r => FINANCE_TYPES.includes(r));
   const isBudgetOwner = req.user?.user_type === 'budget_owner' ||
                         req.user?.roles?.includes('budget_owner');
 
-  if (!isCFO && !isAdmin && !isBudgetOwner) {
-    return res.status(403).json({ success: false, message: 'Unauthorized: Financial access required' });
+  if (!isFinanceOrCFO && !isAdmin && !isBudgetOwner) {
+    return res.status(403).json({ success: false, message: 'Unauthorized: Financial or Admin access required' });
   }
   next();
 };
