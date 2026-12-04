@@ -123,6 +123,7 @@ async function ensureSchema() {
 
   // 3. Relax legacy NOT NULL columns without defaults (for MySQL STRICT_TRANS_TABLES compatibility)
   const modifyChecks = [
+    { table: 'capex_request', column: 'status', sql: "MODIFY COLUMN `status` VARCHAR(100) NOT NULL DEFAULT 'Initiated'" },
     { table: 'capex_request', column: 'it_reviewer_comment', sql: 'MODIFY COLUMN `it_reviewer_comment` TEXT NULL DEFAULT NULL' },
     { table: 'capex_request', column: 'non_budgeted_itreviewer_comment', sql: 'MODIFY COLUMN `non_budgeted_itreviewer_comment` INT(11) NULL DEFAULT NULL' },
     { table: 'capex_request_track', column: 'previous_opt', sql: "MODIFY COLUMN `previous_opt` VARCHAR(255) NULL DEFAULT ''" },
