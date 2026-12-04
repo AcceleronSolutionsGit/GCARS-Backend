@@ -128,6 +128,7 @@ async function ensureSchema() {
     { table: 'capex_request', column: 'non_budgeted_itreviewer_comment', sql: 'MODIFY COLUMN `non_budgeted_itreviewer_comment` INT(11) NULL DEFAULT NULL' },
     { table: 'capex_request_track', column: 'previous_opt', sql: "MODIFY COLUMN `previous_opt` VARCHAR(255) NULL DEFAULT ''" },
     { table: 'capex_request_track', column: 'status', sql: "MODIFY COLUMN `status` VARCHAR(50) NULL DEFAULT 'Inprogress'" },
+    { table: 'capex_notification', column: 'status', sql: "MODIFY COLUMN `status` VARCHAR(50) NOT NULL DEFAULT 'new'" },
   ];
 
   for (const { table, column, sql } of modifyChecks) {
