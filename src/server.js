@@ -109,11 +109,17 @@ app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
   res.status(500).json({ success: false, message: 'Internal server error' });
 });
 
+const ensureSchema = require('./utils/ensureSchema');
+
 // ── Server Start ──────────────────────────────────────────────
 const PORT = process.env.PORT || 5040;
-app.listen(PORT, () => {
-  console.log(`🚀 G-CARS 2 API running on http://localhost:${PORT}`);
-  console.log(`📊 Environment: ${process.env.NODE_ENV || 'development'}`);
-});
+ensureSchema()
+  .catch(err => console.error('⚠️ Startup schema check error:', err.message))
+  .finally(() => {
+    app.listen(PORT, () => {
+      console.log(`🚀 G-CARS 2 API running on http://localhost:${PORT}`);
+      console.log(`📊 Environment: ${process.env.NODE_ENV || 'development'}`);
+    });
+  });
 
 module.exports = app;
