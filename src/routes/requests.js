@@ -80,6 +80,43 @@ async function checkQuarterlyBudget(allocation_id, requestedAmount) {
   return { allowed: true };
 }
 
+/**
+ * Checks whether an asset group ID / name represents an IT asset.
+ */
+function isITAssetGroup(groupId, groupName) {
+  const upper = (groupName || '').toUpperCase();
+  return Number(groupId) === 1 || (upper.includes('IT') && !upper.includes('NON IT') && !upper.includes('NON-IT'));
+}
+
+/**
+ * Resolves the active IT Head employee number from broad_function_head
+ * (prioritizing 'IT Head', then 'it_admin', then users with role 'it_head'/'it_admin').
+ */
+async function resolveITHeadEmpNo() {
+  const [bfhRows] = await db.query(
+    `SELECT emp_no FROM capex_master_broad_function_head
+     WHERE budget_owner = 'Active'
+       AND emp_no IS NOT NULL AND emp_no != ''
+       AND (LOWER(head) LIKE '%it head%' OR LOWER(head) = 'it_admin' OR LOWER(head) LIKE '%it reviewer%')
+     ORDER BY (LOWER(head) LIKE '%it head%') DESC, (LOWER(head) = 'it head') DESC, id ASC
+     LIMIT 1`
+  );
+  if (bfhRows.length > 0 && bfhRows[0].emp_no) {
+    return bfhRows[0].emp_no;
+  }
+
+  const [roleRows] = await db.query(
+    `SELECT u.emp_no FROM users u
+     JOIN role_user ru ON ru.user_id = u.id
+     JOIN roles r ON r.id = ru.role_id
+     WHERE u.status = 'Active' AND u.emp_no IS NOT NULL AND u.emp_no != ''
+       AND LOWER(r.name) IN ('it_head', 'it_admin', 'it_reviewer')
+     ORDER BY (LOWER(r.name) = 'it_head') DESC, u.id ASC
+     LIMIT 1`
+  );
+  return roleRows[0]?.emp_no || null;
+}
+
 async function getWorkflowChain(sbu, requestType, amount, userId, isITAsset = true, requestRecord = null) {
   let flowId = null;
 
@@ -116,7 +153,7 @@ async function getWorkflowChain(sbu, requestType, amount, userId, isITAsset = tr
       [flowId || 1, requestType || 'CAPEX']
     );
   }
-  return steps.filter(s => {
+  const filtered = steps.filter(s => {
     if (s.role_key === 'it_admin' && !isITAsset) {
       if (requestRecord && (requestRecord.it_approve || requestRecord.active_approver === 'it_admin')) {
         return true;
@@ -125,6 +162,27 @@ async function getWorkflowChain(sbu, requestType, amount, userId, isITAsset = tr
     }
     return Number(amount) >= Number(s.amount_min) && Number(amount) <= Number(s.amount_max);
   });
+
+  // Guarantee every IT asset request includes the IT Head review step
+  if (isITAsset && !filtered.some(s => s.role_key === 'it_admin')) {
+    const itStep = {
+      id: 0,
+      flow_id: flowId || 1,
+      step_order: 2,
+      step_name: 'IT Head Review',
+      department: 'All',
+      role_key: 'it_admin',
+      label: 'IT Head',
+      amount_min: 0,
+      amount_max: 9999999999,
+      applies_to: 'BOTH',
+      is_active: 1
+    };
+    const supIdx = filtered.findIndex(s => s.role_key === 'supervisor');
+    filtered.splice(supIdx >= 0 ? supIdx + 1 : 0, 0, itStep);
+  }
+
+  return filtered;
 }
 
 /**
@@ -170,6 +228,12 @@ async function determineSpecificApprover(requestId, roleKey) {
 
   if (roleKey === 'budget_owner') {
     const assetName = (request.asset_name || '').toLowerCase();
+
+    // All IT requests route to the IT Head
+    if (isITAssetGroup(request.group_id, request.group_name)) {
+      const itHead = await resolveITHeadEmpNo();
+      if (itHead) return itHead;
+    }
     
     // a. Check Workflow Matrix for explicit overrides based on Asset, SBU, and Broad Function
     const sbuIdStr  = request.sbu_id ? String(request.sbu_id) : '';
@@ -234,9 +298,8 @@ async function determineSpecificApprover(requestId, roleKey) {
 
     // c. Default rules (IT, Mining, or BF Head)
     const groupId = request.asset_group_id || request.group_id;
-    if (groupId === 1 || (request.asset_group_name && request.asset_group_name.toUpperCase().includes('IT'))) {
-       const [iRows] = await db.query("SELECT emp_no FROM capex_master_broad_function_head WHERE LOWER(head) LIKE '%it head%' OR LOWER(head) = 'it_admin' LIMIT 1");
-       return iRows[0]?.emp_no;
+    if (isITAssetGroup(groupId, request.asset_group_name || request.group_name)) {
+       return await resolveITHeadEmpNo();
     }
     const requesterSbu = request.sbu || request.requester_sbu;
     if (requesterSbu && requesterSbu.toUpperCase().includes('MINING')) {
@@ -260,8 +323,7 @@ async function determineSpecificApprover(requestId, roleKey) {
   }
 
   if (roleKey === 'it_admin') {
-     const [iRows] = await db.query("SELECT emp_no FROM capex_master_broad_function_head WHERE LOWER(head) LIKE '%it head%' OR LOWER(head) = 'it_admin' LIMIT 1");
-     return iRows[0]?.emp_no;
+     return await resolveITHeadEmpNo();
   }
 
   if (roleKey === 'cfo') {
@@ -394,7 +456,7 @@ router.get('/', async (req, res) => {
       'supervisor': 'Direct Supervisor',
       'budget_owner': 'Budget Owner',
       'accountant': 'Divisional Accountant',
-      'it_admin': 'IT Reviewer',
+      'it_admin': 'IT Head',
       'cfo': 'Chief Financial Officer',
       'cmd': 'Managing Director',
       'finance': 'Finance Head',
@@ -520,7 +582,7 @@ router.get('/:id', async (req, res) => {
       'supervisor': 'Direct Supervisor',
       'budget_owner': 'Budget Owner',
       'accountant': 'Divisional Accountant',
-      'it_admin': 'IT Reviewer',
+      'it_admin': 'IT Head',
       'cfo': 'Chief Financial Officer',
       'cmd': 'Managing Director',
       'finance': 'Finance Head',
@@ -767,8 +829,7 @@ router.post('/', upload.array('attachments', 10), async (req, res) => {
     const reqSbu = (request_type === 'BULK' && sbu) ? sbu : employee.sbu;
     const [atRows] = await db.query('SELECT asset_group FROM capex_master_asset_type WHERE id = ?', [asset_type]);
     const [agRows] = await db.query('SELECT name FROM capex_master_asset_group WHERE id = ?', [atRows[0]?.asset_group]);
-      const assetGroupName = (agRows[0]?.name || '').toUpperCase();
-      const isITAsset = atRows[0]?.asset_group === 1 || (assetGroupName.includes('IT') && !assetGroupName.includes('NON IT'));
+    const isITAsset = isITAssetGroup(atRows[0]?.asset_group, agRows[0]?.name);
     const chain = await getWorkflowChain(reqSbu, request_type || 'CAPEX', amount_ext_gst || 0, req.user.id, isITAsset);
     const firstRole = chain.length > 0 ? chain[0].role_key : 'Approved';
 
@@ -887,7 +948,7 @@ router.post('/:id/approve', async (req, res) => {
     const isAdmin = ['admin', 'superadmin', 'super_admin'].includes(req.user.user_type) || req.user.roles?.some(r => ['admin', 'superadmin', 'super_admin'].includes(r));
     const userRoles = [req.user.user_type, ...(req.user.roles || [])];
     const isDesignatedEmp = request.active_approver_emp_no && String(request.active_approver_emp_no) === String(req.user.emp_no);
-    const isRoleMatch = userRoles.includes(request.active_approver);
+    const isRoleMatch = userRoles.includes(request.active_approver) || (request.active_approver === 'it_admin' && userRoles.includes('it_head'));
     const isAuthorized = isAdmin || (request.active_approver_emp_no ? (isDesignatedEmp || isRoleMatch) : isRoleMatch);
 
     if (!isAuthorized) {
@@ -902,12 +963,13 @@ router.post('/:id/approve', async (req, res) => {
     const [atRows] = await db.query('SELECT asset_group, asset_name FROM capex_master_asset_type WHERE id = ?', [request.asset_type]);
     const assetTypeRow = atRows[0] || {};
     const [agRows] = await db.query('SELECT name FROM capex_master_asset_group WHERE id = ?', [assetTypeRow.asset_group]);
-    const assetGroupName = (agRows[0]?.name || '').toUpperCase();
-    let isITAsset = assetTypeRow.asset_group === 1 || (assetGroupName.includes('IT') && !assetGroupName.includes('NON IT'));
+    let isITAsset = isITAssetGroup(assetTypeRow.asset_group, agRows[0]?.name);
 
-      const [uRows] = await db.query('SELECT id FROM users WHERE emp_no = ?', [request.emp_no]);
-      const requester = uRows[0];
-    const chain = await getWorkflowChain(request.sbu || '', request.request_type, request.amount_ext_gst || 0, requester?.id, isITAsset);
+    const [uRows] = await db.query('SELECT id FROM users WHERE emp_no = ?', [request.emp_no]);
+    const [empSbuRows] = await db.query('SELECT sbu FROM capex_master_employee WHERE emp_no = ? LIMIT 1', [request.emp_no]);
+    const requester = uRows[0];
+    const reqSbu = request.target_sbu || empSbuRows[0]?.sbu || 'All';
+    const chain = await getWorkflowChain(reqSbu, request.request_type, request.amount_ext_gst || 0, requester?.id, isITAsset, request);
     const currentIndex = chain.findIndex(c => c.role_key === approveLevel);
     let nextStep = currentIndex >= 0 && currentIndex < chain.length - 1 ? chain[currentIndex + 1] : null;
     let nextLevel = nextStep ? nextStep.role_key : 'Approved';
@@ -1190,7 +1252,7 @@ router.post('/:id/reject', async (req, res) => {
     const isAdmin = ['admin', 'superadmin', 'super_admin'].includes(req.user.user_type) || req.user.roles?.some(r => ['admin', 'superadmin', 'super_admin'].includes(r));
     const userRoles = [req.user.user_type, ...(req.user.roles || [])];
     const isDesignatedEmp = request.active_approver_emp_no && String(request.active_approver_emp_no) === String(req.user.emp_no);
-    const isRoleMatch = userRoles.includes(request.active_approver);
+    const isRoleMatch = userRoles.includes(request.active_approver) || (request.active_approver === 'it_admin' && userRoles.includes('it_head'));
     const isAuthorized = isAdmin || (request.active_approver_emp_no ? (isDesignatedEmp || isRoleMatch) : isRoleMatch);
 
     if (!isAuthorized) {
@@ -1273,12 +1335,13 @@ router.post('/bulk-approve', async (req, res) => {
       const [atRows] = await db.query('SELECT asset_group, asset_name FROM capex_master_asset_type WHERE id = ?', [request.asset_type]);
       const assetTypeRow = atRows[0] || {};
       const [agRows] = await db.query('SELECT name FROM capex_master_asset_group WHERE id = ?', [assetTypeRow.asset_group]);
-      const assetGroupName = (agRows[0]?.name || '').toUpperCase();
-      const isITAsset = assetTypeRow.asset_group === 1 || (assetGroupName.includes('IT') && !assetGroupName.includes('NON IT'));
+      const isITAsset = isITAssetGroup(assetTypeRow.asset_group, agRows[0]?.name);
 
-      const [eRows] = await db.query('SELECT sbu, id FROM users WHERE emp_no = ?', [request.emp_no]);
+      const [eRows] = await db.query('SELECT id FROM users WHERE emp_no = ?', [request.emp_no]);
+      const [empSbuRows] = await db.query('SELECT sbu FROM capex_master_employee WHERE emp_no = ? LIMIT 1', [request.emp_no]);
       const employee = eRows[0];
-      const chain = await getWorkflowChain(employee?.sbu || 'All', request.request_type, request.amount_ext_gst || 0, employee?.id, isITAsset);
+      const reqSbu = request.target_sbu || empSbuRows[0]?.sbu || 'All';
+      const chain = await getWorkflowChain(reqSbu, request.request_type, request.amount_ext_gst || 0, employee?.id, isITAsset, request);
       const currentIndex = chain.findIndex(c => c.role_key === approveLevel);
       const nextStep = currentIndex >= 0 && currentIndex < chain.length - 1 ? chain[currentIndex + 1] : null;
       const nextLevel = nextStep ? nextStep.role_key : 'Approved';
