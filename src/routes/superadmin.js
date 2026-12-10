@@ -59,7 +59,7 @@
 const express = require('express');
 const bcrypt  = require('bcryptjs');
 const db      = require('../db');
-const { authMiddleware, superAdminOnly, cfoOrAdmin } = require('../middleware/auth');
+const { authMiddleware, superAdminOnly, cfoOrAdmin, financeHeadOnly } = require('../middleware/auth');
 const router  = express.Router();
 
 // Apply JWT authentication to every route in this file
@@ -273,7 +273,7 @@ router.get('/dashboard', cfoOrAdmin, async (req, res) => {
 // ═══════════════════════════════════════════════════════════════
 
 // GET /api/superadmin/allocations - list allocations with pagination/filters
-router.get('/allocations', cfoOrAdmin, async (req, res) => {
+router.get('/allocations', financeHeadOnly, async (req, res) => {
   try {
     const { year, page = 1, limit = 50, search = '', asset_group, budget_type } = req.query;
     console.log('[DEBUG] Allocations Filter:', { year, page, limit, search, asset_group, budget_type });
@@ -315,7 +315,7 @@ router.get('/allocations', cfoOrAdmin, async (req, res) => {
 });
 
 // POST /api/superadmin/allocations - create allocation
-router.post('/allocations', cfoOrAdmin, async (req, res) => {
+router.post('/allocations', financeHeadOnly, async (req, res) => {
   try {
     let { sbu_id, bfun_id, loc_id, asset_group, asset_type, budget_type, budgeted_amount, year, description } = req.body;
     
@@ -375,7 +375,7 @@ router.post('/allocations', cfoOrAdmin, async (req, res) => {
 });
 
 // POST /api/superadmin/allocations/bulk-upload - Bulk CSV/Excel upload of budgets (CFO / Finance / Admin)
-router.post('/allocations/bulk-upload', cfoOrAdmin, async (req, res) => {
+router.post('/allocations/bulk-upload', financeHeadOnly, async (req, res) => {
   try {
     const { allocations = [], defaultYear } = req.body;
     if (!Array.isArray(allocations) || allocations.length === 0) {
@@ -561,7 +561,7 @@ router.post('/allocations/bulk-upload', cfoOrAdmin, async (req, res) => {
 });
 
 // POST /api/superadmin/allocations/copy-year - Initialize a new calendar year's budgets from an existing year
-router.post('/allocations/copy-year', cfoOrAdmin, async (req, res) => {
+router.post('/allocations/copy-year', financeHeadOnly, async (req, res) => {
   try {
     const sourceYear = Number(req.body.sourceYear);
     const targetYear = Number(req.body.targetYear);
@@ -628,7 +628,7 @@ router.post('/allocations/copy-year', cfoOrAdmin, async (req, res) => {
 });
 
 // PUT /api/superadmin/allocations/:id
-router.put('/allocations/:id', cfoOrAdmin, async (req, res) => {
+router.put('/allocations/:id', financeHeadOnly, async (req, res) => {
   try {
     const { budgeted_amount, description, status } = req.body;
     await db.query(
@@ -642,7 +642,7 @@ router.put('/allocations/:id', cfoOrAdmin, async (req, res) => {
 });
 
 // DELETE /api/superadmin/allocations/:id
-router.delete('/allocations/:id', cfoOrAdmin, async (req, res) => {
+router.delete('/allocations/:id', financeHeadOnly, async (req, res) => {
   try {
     await db.query("UPDATE capex_allocation SET status = 'Delete' WHERE id = ?", [req.params.id]);
     res.json({ success: true, message: 'Allocation deleted' });

@@ -126,4 +126,45 @@ const cfoOrAdmin = (req, res, next) => {
   next();
 };
 
-module.exports = { authMiddleware, superAdminOnly, adminOrSuperAdmin, cfoOrAdmin };
+const db = require('../db');
+
+/**
+ * financeHeadOnly
+ * ──────────────────────────────────────────────────────────────
+ * Strictly restricts Budget Allocation endpoints to the Finance Head
+ * (NOT Admin, NOT SuperAdmin, NOT Budget Owner).
+ */
+const financeHeadOnly = async (req, res, next) => {
+  try {
+    const userType = String(req.user?.user_type || '').toLowerCase();
+    const rolesLower = (req.user?.roles || []).map(r => String(r).toLowerCase());
+    const FINANCE_HEAD_ROLES = ['finance_head', 'finance', 'finance_admin'];
+
+    let isFinanceHead = Boolean(req.user?.is_finance_head)
+      || FINANCE_HEAD_ROLES.includes(userType)
+      || rolesLower.some(r => FINANCE_HEAD_ROLES.includes(r));
+
+    if (!isFinanceHead && req.user?.emp_no) {
+      const [bfhRows] = await db.query(
+        `SELECT id FROM capex_master_broad_function_head
+         WHERE emp_no = ? AND budget_owner = 'Active' AND LOWER(head) LIKE '%finance head%'
+         LIMIT 1`,
+        [req.user.emp_no]
+      );
+      if (bfhRows.length > 0) isFinanceHead = true;
+    }
+
+    if (!isFinanceHead) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: Only Finance Head is authorized to manage Budget Allocations.'
+      });
+    }
+    next();
+  } catch (err) {
+    console.error('[financeHeadOnly Error]:', err);
+    return res.status(500).json({ success: false, message: 'Authorization check failed' });
+  }
+};
+
+module.exports = { authMiddleware, superAdminOnly, adminOrSuperAdmin, cfoOrAdmin, financeHeadOnly };

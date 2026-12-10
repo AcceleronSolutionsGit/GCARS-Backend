@@ -121,6 +121,25 @@ router.post('/login', loginLimiter, async (req, res) => {
     );
     const permissions = permRows.map(p => p.name);
 
+    // Compute strict Finance Head & Location User flags (NOT inherited by Admin/SuperAdmin)
+    const rolesLower = roles.map(r => String(r).toLowerCase());
+    const userTypeLower = String(user.user_type || '').toLowerCase();
+    let is_location_user = rolesLower.some(r => ['request_location', 'loc_user', 'location_user'].includes(r));
+    let is_finance_head = ['finance_head', 'finance', 'finance_admin'].includes(userTypeLower)
+      || rolesLower.some(r => ['finance_head', 'finance', 'finance_admin'].includes(r));
+
+    if (user.emp_no) {
+      const [bfhFlags] = await db.query(
+        `SELECT head FROM capex_master_broad_function_head WHERE emp_no = ? AND budget_owner = 'Active'`,
+        [user.emp_no]
+      );
+      for (const b of bfhFlags) {
+        const h = String(b.head || '').toLowerCase();
+        if (h.includes('finance head')) is_finance_head = true;
+        if (h.includes('location')) is_location_user = true;
+      }
+    }
+
     // ── Sign JWT ───────────────────────────────────────────────
     if (!process.env.JWT_SECRET) {
       throw new Error('JWT_SECRET is not configured on server');
@@ -135,6 +154,8 @@ router.post('/login', loginLimiter, async (req, res) => {
         user_type: user.user_type,
         roles,
         permissions,
+        is_location_user,
+        is_finance_head,
       },
       process.env.JWT_SECRET,
       { expiresIn: process.env.JWT_EXPIRES_IN || '8h' }
@@ -152,6 +173,8 @@ router.post('/login', loginLimiter, async (req, res) => {
         user_type: user.user_type,
         roles,
         permissions,
+        is_location_user,
+        is_finance_head,
       },
     });
   } catch (err) {
@@ -227,12 +250,15 @@ router.post('/change-password', require('../middleware/auth').authMiddleware, as
  */
 router.get('/me', require('../middleware/auth').authMiddleware, async (req, res) => {
   try {
-    // Join with capex_master_employee to get the full employee profile
+    // Join with capex_master_employee (and reporting supervisor) to get the full employee profile
     const [rows] = await db.query(
       `SELECT u.id, u.username, u.email, u.emp_no, u.user_type, u.status,
-              me.name, me.grade, me.desg, me.sbu, me.b_func, me.location
+              me.name, me.grade, me.desg, me.sbu, me.b_func, me.location,
+              me.compcode, me.territory, me.rpt_code,
+              sup.name as supervisor_name
        FROM users u
-       LEFT JOIN capex_master_employee me ON me.emp_no = u.emp_no
+       LEFT JOIN (SELECT * FROM (SELECT *, ROW_NUMBER() OVER(PARTITION BY emp_no ORDER BY id DESC) as rn FROM capex_master_employee) t WHERE rn = 1) me ON me.emp_no = u.emp_no
+       LEFT JOIN (SELECT * FROM (SELECT emp_no, name, ROW_NUMBER() OVER(PARTITION BY emp_no ORDER BY id DESC) as rn FROM capex_master_employee) t2 WHERE rn = 1) sup ON sup.emp_no = me.rpt_code
        WHERE u.id = ? LIMIT 1`,
       [req.user.id]
     );
@@ -262,8 +288,28 @@ router.get('/me', require('../middleware/auth').authMiddleware, async (req, res)
     );
     const permissions = permRows.map(p => p.name);
 
-    user.roles       = roles;
-    user.permissions = permissions;
+    const rolesLower = roles.map(r => String(r).toLowerCase());
+    const userTypeLower = String(user.user_type || '').toLowerCase();
+    let is_location_user = rolesLower.some(r => ['request_location', 'loc_user', 'location_user'].includes(r));
+    let is_finance_head = ['finance_head', 'finance', 'finance_admin'].includes(userTypeLower)
+      || rolesLower.some(r => ['finance_head', 'finance', 'finance_admin'].includes(r));
+
+    if (user.emp_no) {
+      const [bfhFlags] = await db.query(
+        `SELECT head FROM capex_master_broad_function_head WHERE emp_no = ? AND budget_owner = 'Active'`,
+        [user.emp_no]
+      );
+      for (const b of bfhFlags) {
+        const h = String(b.head || '').toLowerCase();
+        if (h.includes('finance head')) is_finance_head = true;
+        if (h.includes('location')) is_location_user = true;
+      }
+    }
+
+    user.roles            = roles;
+    user.permissions      = permissions;
+    user.is_location_user = is_location_user;
+    user.is_finance_head  = is_finance_head;
 
     res.json({ success: true, user });
   } catch (err) {

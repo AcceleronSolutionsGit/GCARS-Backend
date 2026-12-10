@@ -928,6 +928,35 @@ router.post('/', upload.array('attachments', 10), async (req, res) => {
                          req.user.roles?.some(r => ['admin', 'superadmin', 'super_admin', 'cfo', 'finance', 'finance_admin'].includes(r));
 
     const isLocReq = String(is_loc_request || '').toUpperCase() === 'Y' || is_loc_request === true || String(is_loc_request) === '1';
+
+    // Strict guard: ONLY authorized Location Users (managed via Manage Location User) may create Location Requests — NOT Admin or SuperAdmin
+    if (isLocReq) {
+      const rolesLower = (req.user.roles || []).map(r => String(r).toLowerCase());
+      let isLocUser = Boolean(req.user.is_location_user)
+        || rolesLower.some(r => ['request_location', 'loc_user', 'location_user'].includes(r));
+      if (!isLocUser && req.user.id) {
+        const [ruRows] = await db.query(
+          `SELECT ru.role_id FROM role_user ru JOIN roles r ON r.id = ru.role_id
+           WHERE ru.user_id = ? AND (ru.role_id = 27 OR LOWER(r.name) IN ('request_location', 'loc_user', 'location_user'))
+           LIMIT 1`,
+          [req.user.id]
+        );
+        if (ruRows.length > 0) isLocUser = true;
+      }
+      if (!isLocUser && req.user.emp_no) {
+        const [bfhLoc] = await db.query(
+          `SELECT id FROM capex_master_broad_function_head WHERE emp_no = ? AND budget_owner = 'Active' AND LOWER(head) LIKE '%location%' LIMIT 1`,
+          [req.user.emp_no]
+        );
+        if (bfhLoc.length > 0) isLocUser = true;
+      }
+      if (!isLocUser) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden: Only authorized Location Users (configured in Manage Location User) can create Location Requests.'
+        });
+      }
+    }
     let resolvedLocCode = loc_location || null;
     let resolvedLocPlant = loc_plant || null;
     let resolvedLocId = loc_id ? Number(loc_id) : null;
