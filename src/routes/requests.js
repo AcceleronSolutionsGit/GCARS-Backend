@@ -143,15 +143,38 @@ async function getWorkflowChain(sbu, requestType, amount, userId, isITAsset = tr
   }
 
   // 3. Fetch steps for the selected flow
-  let [steps] = await db.query(
-    "SELECT * FROM gcars_workflow_config WHERE flow_id = ? AND department = ? AND applies_to IN ('BOTH', ?) AND is_active = 1 ORDER BY step_order ASC",
-    [flowId || 1, sbu || 'All', requestType || 'CAPEX']
-  );
-  if (!steps.length) {
-    [steps] = await db.query(
-      "SELECT * FROM gcars_workflow_config WHERE flow_id = ? AND department = 'All' AND applies_to IN ('BOTH', ?) AND is_active = 1 ORDER BY step_order ASC",
-      [flowId || 1, requestType || 'CAPEX']
+  // For IT assets, prioritize a dynamically configured 'IT_ASSETS' workflow if present
+  let steps = [];
+  let usedDynamicITFlow = false;
+  if (isITAsset) {
+    let [itSteps] = await db.query(
+      "SELECT * FROM gcars_workflow_config WHERE flow_id = ? AND department = ? AND applies_to = 'IT_ASSETS' AND is_active = 1 ORDER BY step_order ASC",
+      [flowId || 1, sbu || 'All']
     );
+    if (!itSteps.length) {
+      [itSteps] = await db.query(
+        "SELECT * FROM gcars_workflow_config WHERE flow_id = ? AND department = 'All' AND applies_to = 'IT_ASSETS' AND is_active = 1 ORDER BY step_order ASC",
+        [flowId || 1]
+      );
+    }
+    if (itSteps.length > 0) {
+      steps = itSteps;
+      usedDynamicITFlow = true;
+    }
+  }
+
+  if (!steps.length) {
+    let [stdSteps] = await db.query(
+      "SELECT * FROM gcars_workflow_config WHERE flow_id = ? AND department = ? AND applies_to IN ('BOTH', ?) AND is_active = 1 ORDER BY step_order ASC",
+      [flowId || 1, sbu || 'All', requestType || 'CAPEX']
+    );
+    if (!stdSteps.length) {
+      [stdSteps] = await db.query(
+        "SELECT * FROM gcars_workflow_config WHERE flow_id = ? AND department = 'All' AND applies_to IN ('BOTH', ?) AND is_active = 1 ORDER BY step_order ASC",
+        [flowId || 1, requestType || 'CAPEX']
+      );
+    }
+    steps = stdSteps;
   }
 
   const isOpex = String(requestType || '').toUpperCase() === 'OPEX' || Number(requestRecord?.budget_type) === 3;
@@ -183,8 +206,8 @@ async function getWorkflowChain(sbu, requestType, amount, userId, isITAsset = tr
     return Number(amount) >= Number(s.amount_min) && Number(amount) <= Number(s.amount_max);
   });
 
-  // Guarantee every IT asset request includes the IT Head review step
-  if (isITAsset && !filtered.some(s => s.role_key === 'it_admin')) {
+  // Guarantee IT Head review step on fallback flows when no dedicated IT_ASSETS flow is configured
+  if (isITAsset && !usedDynamicITFlow && !filtered.some(s => s.role_key === 'it_admin')) {
     const itStep = {
       id: 0,
       flow_id: flowId || 1,

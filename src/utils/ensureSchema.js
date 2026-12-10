@@ -129,6 +129,8 @@ async function ensureSchema() {
     { table: 'capex_request_track', column: 'previous_opt', sql: "MODIFY COLUMN `previous_opt` VARCHAR(255) NULL DEFAULT ''" },
     { table: 'capex_request_track', column: 'status', sql: "MODIFY COLUMN `status` VARCHAR(50) NULL DEFAULT 'Inprogress'" },
     { table: 'capex_notification', column: 'status', sql: "MODIFY COLUMN `status` VARCHAR(50) NOT NULL DEFAULT 'new'" },
+    { table: 'gcars_workflow_config', column: 'applies_to', sql: "MODIFY COLUMN `applies_to` VARCHAR(20) NOT NULL DEFAULT 'BOTH'" },
+    { table: 'gcars_workflows', column: 'request_type', sql: "MODIFY COLUMN `request_type` VARCHAR(20) DEFAULT 'BOTH'" },
   ];
 
   for (const { table, column, sql } of modifyChecks) {

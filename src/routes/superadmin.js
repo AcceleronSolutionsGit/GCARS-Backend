@@ -1683,10 +1683,11 @@ router.put('/workflow/bulk-toggle', async (req, res) => {
   try {
     const { type, department, target_state } = req.body;
     await ensureWorkflowTable();
+    const isDedicatedFlow = type === 'IT_ASSETS' || type === 'BULK';
     await db.query(
-      `UPDATE gcars_workflow_config 
-       SET is_active = ?, updated_at=NOW() 
-       WHERE department=? AND (applies_to=? OR applies_to='BOTH') AND flow_id=?`,
+      isDedicatedFlow
+        ? `UPDATE gcars_workflow_config SET is_active = ?, updated_at=NOW() WHERE department=? AND applies_to=? AND flow_id=?`
+        : `UPDATE gcars_workflow_config SET is_active = ?, updated_at=NOW() WHERE department=? AND (applies_to=? OR applies_to='BOTH') AND flow_id=?`,
       [target_state ? 1 : 0, department, type, req.body.flow_id || 1]
     );
     res.json({ success: true, message: 'Flow toggled' });
@@ -1787,25 +1788,35 @@ router.post('/workflow-seed-defaults', async (req, res) => {
       { label: 'Finance / SAP Entry',  role_key: 'finance',       step_order: 7, applies_to: 'CAPEX', amount_min: 0,           amount_max: 99999999, is_active: 1 },
 
       // ── OPEX FLOW ───────────────────────────────────────────────────────────
-      // Requester → Supervisor → Budget Owner → Accountant → CFO → Finance
-      // (No IT/PS step; CMD not required for OPEX)
-      { label: 'Supervisor Approval',  role_key: 'supervisor',    step_order: 1, applies_to: 'OPEX',  amount_min: 0,           amount_max: 99999999, is_active: 1 },
-      { label: 'Budget Owner',         role_key: 'budget_owner',  step_order: 2, applies_to: 'OPEX',  amount_min: 0,           amount_max: 99999999, is_active: 1 },
-      { label: 'Accountant',           role_key: 'accountant',    step_order: 3, applies_to: 'OPEX',  amount_min: 0,           amount_max: 99999999, is_active: 1 },
-      { label: 'CFO Approval',         role_key: 'cfo',           step_order: 4, applies_to: 'OPEX',  amount_min: 300000,      amount_max: 99999999, is_active: 1 },
-      { label: 'Finance / SAP Entry',  role_key: 'finance',       step_order: 5, applies_to: 'OPEX',  amount_min: 0,           amount_max: 99999999, is_active: 1 },
+      // Requester → Supervisor → Budget Owner → Accountant → CFO → CMD → Finance
+      { label: 'Supervisor Approval',  role_key: 'supervisor',    step_order: 1, applies_to: 'OPEX',      amount_min: 0,           amount_max: 9999999999, is_active: 1 },
+      { label: 'Budget Owner',         role_key: 'budget_owner',  step_order: 2, applies_to: 'OPEX',      amount_min: 0,           amount_max: 9999999999, is_active: 1 },
+      { label: 'Accountant',           role_key: 'accountant',    step_order: 3, applies_to: 'OPEX',      amount_min: 0,           amount_max: 9999999999, is_active: 1 },
+      { label: 'CFO Approval',         role_key: 'cfo',           step_order: 4, applies_to: 'OPEX',      amount_min: 0,           amount_max: 9999999999, is_active: 1 },
+      { label: 'CMD / MD Approval',    role_key: 'cmd',           step_order: 5, applies_to: 'OPEX',      amount_min: 0,           amount_max: 9999999999, is_active: 1 },
+      { label: 'Finance / SAP Entry',  role_key: 'finance',       step_order: 6, applies_to: 'OPEX',      amount_min: 0,           amount_max: 9999999999, is_active: 1 },
+
+      // ── IT ASSETS FLOW (Dynamic IT Hardware & Software Flow) ────────────────
+      // Requester → Supervisor → IT Head → Budget Owner → Accountant → CFO → CMD → Finance
+      { label: 'Supervisor Approval',  role_key: 'supervisor',    step_order: 1, applies_to: 'IT_ASSETS', amount_min: 0,           amount_max: 9999999999, is_active: 1 },
+      { label: 'IT Head Review',       role_key: 'it_admin',      step_order: 2, applies_to: 'IT_ASSETS', amount_min: 0,           amount_max: 9999999999, is_active: 1 },
+      { label: 'Budget Owner',         role_key: 'budget_owner',  step_order: 3, applies_to: 'IT_ASSETS', amount_min: 0,           amount_max: 9999999999, is_active: 1 },
+      { label: 'Accountant',           role_key: 'accountant',    step_order: 4, applies_to: 'IT_ASSETS', amount_min: 0,           amount_max: 9999999999, is_active: 1 },
+      { label: 'CFO Approval',         role_key: 'cfo',           step_order: 5, applies_to: 'IT_ASSETS', amount_min: 500000,      amount_max: 9999999999, is_active: 1 },
+      { label: 'CMD / MD Approval',    role_key: 'cmd',           step_order: 6, applies_to: 'IT_ASSETS', amount_min: 2500000,     amount_max: 9999999999, is_active: 1 },
+      { label: 'Finance / SAP Entry',  role_key: 'finance',       step_order: 7, applies_to: 'IT_ASSETS', amount_min: 0,           amount_max: 9999999999, is_active: 1 },
     ];
 
     for (const s of defaults) {
       await db.query(
         `INSERT INTO gcars_workflow_config
-          (flow_id, department, label, role_key, step_order, applies_to, amount_min, amount_max, is_active, created_at, updated_at)
-         VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
-        [department, s.label, s.role_key, s.step_order, s.applies_to, s.amount_min, s.amount_max, s.is_active]
+          (flow_id, department, step_name, label, role_key, step_order, applies_to, amount_min, amount_max, is_active, created_at, updated_at)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+        [department, s.label, s.label, s.role_key, s.step_order, s.applies_to, s.amount_min, s.amount_max, s.is_active]
       );
     }
 
-    res.json({ success: true, message: `Seeded ${defaults.length} default workflow steps for ${department} (CAPEX: 7, OPEX: 5)` });
+    res.json({ success: true, message: `Seeded ${defaults.length} default workflow steps for ${department} (CAPEX: 7, OPEX: 6, IT Assets: 7)` });
   } catch (err) {
     console.error(err);
     res.status(500).json({ success: false, message: 'Seed failed: ' + err.message });
