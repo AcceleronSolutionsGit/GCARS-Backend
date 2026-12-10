@@ -227,28 +227,39 @@ router.get('/dashboard', cfoOrAdmin, async (req, res) => {
   try {
     const [resUsers] = await db.query('SELECT COUNT(*) as totalUsers FROM users WHERE status = "Active"');
     const [resRequests] = await db.query('SELECT COUNT(*) as totalRequests FROM capex_request');
-    const [resPending] = await db.query("SELECT COUNT(*) as pendingRequests FROM capex_request WHERE status IN ('Pending', 'Initiated', 'IN PROGRESS', 'IN STOCK')");
-    const [resApproved] = await db.query("SELECT COUNT(*) as approvedRequests FROM capex_request WHERE status IN ('Approved', 'COMPLETE', 'PO CREATED', 'SANCTION NUMBER GENERATED', 'ASSET CREATED')");
-    const [resRejected] = await db.query("SELECT COUNT(*) as rejectedRequests FROM capex_request WHERE status IN ('Rejected', 'REJECT', 'FAIL')");
-    const [resEmployees] = await db.query('SELECT COUNT(*) as totalEmployees FROM capex_master_employee WHERE status = "Active"');
-    const [resBudget] = await db.query('SELECT COALESCE(SUM(budgeted_amount),0) as totalBudget FROM capex_allocation WHERE status = "Active"');
-    const [resConsumed] = await db.query('SELECT COALESCE(SUM(budget_amount_consumed),0) as consumedBudget FROM capex_allocation WHERE status = "Active"');
-    const [resCommitted] = await db.query('SELECT COALESCE(SUM(committed_amount),0) as committedBudget FROM capex_allocation WHERE status = "Active"');
+    let activeYear = new Date().getFullYear();
+    try {
+      const [setRows] = await db.query("SELECT setting_value FROM system_settings WHERE setting_key = 'active_calendar_year' LIMIT 1");
+      if (setRows.length > 0 && Number(setRows[0].setting_value)) activeYear = Number(setRows[0].setting_value);
+    } catch { /* ignore */ }
+    const yr = req.query.year ? Number(req.query.year) : activeYear;
 
-    // Recent requests
+    const [resRequestsYr] = await db.query('SELECT COUNT(*) as totalRequests FROM capex_request WHERE YEAR(created_at) = ?', [yr]);
+    const [resPending] = await db.query("SELECT COUNT(*) as pendingRequests FROM capex_request WHERE YEAR(created_at) = ? AND status IN ('Pending', 'Initiated', 'IN PROGRESS', 'IN STOCK')", [yr]);
+    const [resApproved] = await db.query("SELECT COUNT(*) as approvedRequests FROM capex_request WHERE YEAR(created_at) = ? AND status IN ('Approved', 'COMPLETE', 'PO CREATED', 'SANCTION NUMBER GENERATED', 'ASSET CREATED')", [yr]);
+    const [resRejected] = await db.query("SELECT COUNT(*) as rejectedRequests FROM capex_request WHERE YEAR(created_at) = ? AND status IN ('Rejected', 'REJECT', 'FAIL')", [yr]);
+    const [resEmployees] = await db.query('SELECT COUNT(*) as totalEmployees FROM capex_master_employee WHERE status = "Active"');
+    const [resBudget] = await db.query('SELECT COALESCE(SUM(budgeted_amount),0) as totalBudget FROM capex_allocation WHERE status = "Active" AND year = ?', [yr]);
+    const [resConsumed] = await db.query('SELECT COALESCE(SUM(budget_amount_consumed),0) as consumedBudget FROM capex_allocation WHERE status = "Active" AND year = ?', [yr]);
+    const [resCommitted] = await db.query('SELECT COALESCE(SUM(committed_amount),0) as committedBudget FROM capex_allocation WHERE status = "Active" AND year = ?', [yr]);
+
+    // Recent requests for active calendar year
     const [recentRequests] = await db.query(
       `SELECT cr.capex_no, cr.status, cr.created_at, cr.asset_name,
               me.name as requester_name
        FROM capex_request cr
        LEFT JOIN capex_master_employee me ON me.emp_no = cr.emp_no
-       ORDER BY cr.created_at DESC LIMIT 10`
+       WHERE YEAR(cr.created_at) = ?
+       ORDER BY cr.created_at DESC LIMIT 10`,
+      [yr]
     );
 
     res.json({
       success: true,
+      activeYear: yr,
       stats: { 
         totalUsers: resUsers[0]?.totalUsers || 0, 
-        totalRequests: resRequests[0]?.totalRequests || 0, 
+        totalRequests: resRequestsYr[0]?.totalRequests || 0, 
         pendingRequests: resPending[0]?.pendingRequests || 0, 
         approvedRequests: resApproved[0]?.approvedRequests || 0, 
         rejectedRequests: resRejected[0]?.rejectedRequests || 0, 
@@ -643,11 +654,20 @@ router.post('/allocations/copy-year', financeHeadOnly, async (req, res) => {
       created++;
     }
 
+    // Persist active_calendar_year so Admin Dashboard and Reports switch to the newly initialized Calendar Year
+    await db.query(
+      `INSERT INTO system_settings (setting_key, setting_value)
+       VALUES ('active_calendar_year', ?)
+       ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_at = NOW()`,
+      [String(targetYear)]
+    );
+
     res.json({
       success: true,
       created,
       reset,
-      message: `Calendar Year ${targetYear} initialized with ₹0 allocated (${created} created, ${reset} existing reset to ₹0).`
+      activeYear: targetYear,
+      message: `Calendar Year ${targetYear} initialized with ₹0 allocated (${created} created, ${reset} existing reset to ₹0). Dashboard switched to ${targetYear}.`
     });
   } catch (err) {
     console.error('Copy year budget error:', err);

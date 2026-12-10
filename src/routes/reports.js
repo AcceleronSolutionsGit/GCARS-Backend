@@ -47,7 +47,15 @@ router.use(authMiddleware);
  */
 router.get('/dashboard-summary', async (req, res) => {
   try {
-    const { year = new Date().getFullYear() } = req.query;
+    let activeYear = new Date().getFullYear();
+    try {
+      const [setRows] = await db.query("SELECT setting_value FROM system_settings WHERE setting_key = 'active_calendar_year' LIMIT 1");
+      if (setRows.length > 0 && Number(setRows[0].setting_value)) {
+        activeYear = Number(setRows[0].setting_value);
+      }
+    } catch { /* ignore if table not ready */ }
+
+    const year = req.query.year ? Number(req.query.year) : activeYear;
 
     // Determine if the caller has organization-wide report access (Admin / Finance / CFO / CMD / Report Viewer)
     const ORG_REPORT_ROLES = ['admin', 'superadmin', 'super_admin', 'finance', 'finance_admin', 'cfo', 'cmd', 'accountant', 'report_view'];
@@ -117,7 +125,7 @@ router.get('/dashboard-summary', async (req, res) => {
       bySbu = sbuRows;
     }
 
-    res.json({ success: true, data: { stats: capexStats, monthly, budgetUtil, bySbu, isAdmin } });
+    res.json({ success: true, data: { stats: capexStats, monthly, budgetUtil, bySbu, isAdmin, year, activeYear } });
   } catch (err) {
     console.error(err);
     res.status(500).json({ success: false, message: 'Server error' });
