@@ -60,6 +60,7 @@ app.use(cors({
 // ── Body Parsers ──────────────────────────────────────────────
 // Increase JSON limit to 10 MB to support bulk upload payloads.
 app.use(express.json({ limit: '10mb' }));
+app.use(express.text({ type: ['application/xml', 'text/xml'], limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // ── Secure Attachment Access ──────────────────────────────────
@@ -80,6 +81,7 @@ app.use('/api/requests',   require('./routes/requests'));
 app.use('/api/masters',    require('./routes/masters'));
 app.use('/api/reports',    require('./routes/reports'));
 app.use('/api/superadmin', require('./routes/superadmin'));
+app.use('/api/sap',        require('./routes/sap'));
 
 // ── Health Check ──────────────────────────────────────────────
 // Used by load balancers / monitoring to verify the service is up.
