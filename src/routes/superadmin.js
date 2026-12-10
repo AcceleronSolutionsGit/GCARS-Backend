@@ -1797,14 +1797,13 @@ router.post('/workflow-seed-defaults', async (req, res) => {
       { label: 'Finance / SAP Entry',  role_key: 'finance',       step_order: 6, applies_to: 'OPEX',      amount_min: 0,           amount_max: 9999999999, is_active: 1 },
 
       // ── IT ASSETS FLOW (Dynamic IT Hardware & Software Flow) ────────────────
-      // Requester → Supervisor → IT Head → Budget Owner → Accountant → CFO → CMD → Finance
+      // Requester → Supervisor → IT Head → Accountant → CFO → CMD → Finance
       { label: 'Supervisor Approval',  role_key: 'supervisor',    step_order: 1, applies_to: 'IT_ASSETS', amount_min: 0,           amount_max: 9999999999, is_active: 1 },
       { label: 'IT Head Review',       role_key: 'it_admin',      step_order: 2, applies_to: 'IT_ASSETS', amount_min: 0,           amount_max: 9999999999, is_active: 1 },
-      { label: 'Budget Owner',         role_key: 'budget_owner',  step_order: 3, applies_to: 'IT_ASSETS', amount_min: 0,           amount_max: 9999999999, is_active: 1 },
-      { label: 'Accountant',           role_key: 'accountant',    step_order: 4, applies_to: 'IT_ASSETS', amount_min: 0,           amount_max: 9999999999, is_active: 1 },
-      { label: 'CFO Approval',         role_key: 'cfo',           step_order: 5, applies_to: 'IT_ASSETS', amount_min: 500000,      amount_max: 9999999999, is_active: 1 },
-      { label: 'CMD / MD Approval',    role_key: 'cmd',           step_order: 6, applies_to: 'IT_ASSETS', amount_min: 2500000,     amount_max: 9999999999, is_active: 1 },
-      { label: 'Finance / SAP Entry',  role_key: 'finance',       step_order: 7, applies_to: 'IT_ASSETS', amount_min: 0,           amount_max: 9999999999, is_active: 1 },
+      { label: 'Accountant',           role_key: 'accountant',    step_order: 3, applies_to: 'IT_ASSETS', amount_min: 0,           amount_max: 9999999999, is_active: 1 },
+      { label: 'CFO Approval',         role_key: 'cfo',           step_order: 4, applies_to: 'IT_ASSETS', amount_min: 500000,      amount_max: 9999999999, is_active: 1 },
+      { label: 'CMD / MD Approval',    role_key: 'cmd',           step_order: 5, applies_to: 'IT_ASSETS', amount_min: 2500000,     amount_max: 9999999999, is_active: 1 },
+      { label: 'Finance / SAP Entry',  role_key: 'finance',       step_order: 6, applies_to: 'IT_ASSETS', amount_min: 0,           amount_max: 9999999999, is_active: 1 },
     ];
 
     for (const s of defaults) {
@@ -1816,7 +1815,7 @@ router.post('/workflow-seed-defaults', async (req, res) => {
       );
     }
 
-    res.json({ success: true, message: `Seeded ${defaults.length} default workflow steps for ${department} (CAPEX: 7, OPEX: 6, IT Assets: 7)` });
+    res.json({ success: true, message: `Seeded ${defaults.length} default workflow steps for ${department} (CAPEX: 7, OPEX: 6, IT Assets: 6)` });
   } catch (err) {
     console.error(err);
     res.status(500).json({ success: false, message: 'Seed failed: ' + err.message });

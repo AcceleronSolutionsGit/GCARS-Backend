@@ -1173,16 +1173,16 @@ router.post('/:id/approve', async (req, res) => {
 
     const isOpexReq = Number(request.budget_type) === 3 || String(request.request_type || '').toUpperCase() === 'OPEX';
 
+    // Strictly follow the dynamic workflow chain from gcars_workflow_config.
+    // Only apply explicit leadership escalation if the approver opted into it.
     if (isOpexReq && approveLevel === 'cfo' && (nextLevel === 'ceo' || nextLevel === 'leadership_review')) {
        nextLevel = 'cmd';
-    } else if (isITAsset && approveLevel === 'budget_owner' && !isOpexReq) {
-       if (req.body.forwardToLeadership) {
-          nextLevel = 'leadership_review';
-       } else {
-          nextLevel = 'finance';
-       }
-    } else if (approveLevel === 'leadership_review') {
-       nextLevel = 'finance';
+    } else if (req.body.forwardToLeadership && approveLevel !== 'leadership_review' && nextLevel !== 'leadership_review') {
+       nextLevel = 'leadership_review';
+    } else if (approveLevel === 'leadership_review' && currentIndex === -1) {
+       // If leadership_review was dynamically triggered ad-hoc (not a configured step), resume at finance
+       const finStep = chain.find(c => c.role_key === 'finance');
+       nextLevel = finStep ? 'finance' : 'Approved';
     }
 
     // Map level to field
