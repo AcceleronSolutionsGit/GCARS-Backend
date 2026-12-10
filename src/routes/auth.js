@@ -257,9 +257,11 @@ router.get('/me', require('../middleware/auth').authMiddleware, async (req, res)
               me.compcode, me.territory, me.rpt_code,
               sup.name as supervisor_name
        FROM users u
-       LEFT JOIN (SELECT * FROM (SELECT *, ROW_NUMBER() OVER(PARTITION BY emp_no ORDER BY id DESC) as rn FROM capex_master_employee) t WHERE rn = 1) me ON me.emp_no = u.emp_no
-       LEFT JOIN (SELECT * FROM (SELECT emp_no, name, ROW_NUMBER() OVER(PARTITION BY emp_no ORDER BY id DESC) as rn FROM capex_master_employee) t2 WHERE rn = 1) sup ON sup.emp_no = me.rpt_code
-       WHERE u.id = ? LIMIT 1`,
+       LEFT JOIN capex_master_employee me ON me.emp_no = u.emp_no
+       LEFT JOIN (SELECT emp_no, MAX(name) as name FROM capex_master_employee GROUP BY emp_no) sup ON sup.emp_no = me.rpt_code
+       WHERE u.id = ?
+       ORDER BY me.id DESC
+       LIMIT 1`,
       [req.user.id]
     );
 

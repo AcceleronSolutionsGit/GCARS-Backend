@@ -245,13 +245,15 @@ async function determineSpecificApprover(requestId, roleKey) {
            COALESCE(me.rpt_code, NULL) as supervisor, 
            at.asset_group as group_id, ag.name as group_name
     FROM capex_request cr
-    LEFT JOIN (SELECT * FROM (SELECT *, ROW_NUMBER() OVER(PARTITION BY emp_no ORDER BY id DESC) as rn FROM capex_master_employee) t WHERE rn = 1) me ON me.emp_no = cr.emp_no
+    LEFT JOIN capex_master_employee me ON me.emp_no = cr.emp_no
     LEFT JOIN capex_master_sbu_master lsbu ON lsbu.id = cr.loc_sbu AND cr.is_loc_request = 'Y'
     LEFT JOIN capex_master_broad_function lbf ON lbf.id = cr.lcc_bfn AND cr.is_loc_request = 'Y'
     LEFT JOIN capex_master_location lloc ON (lloc.loc_code = cr.loc_location OR CAST(lloc.id AS CHAR) = cr.loc_location) AND cr.is_loc_request = 'Y'
     LEFT JOIN capex_master_asset_type at ON at.id = cr.asset_type
     LEFT JOIN capex_master_asset_group ag ON ag.id = at.asset_group
     WHERE cr.id = ?
+    ORDER BY me.id DESC
+    LIMIT 1
   `, [requestId]);
 
   if (!reqs.length) return null;
@@ -616,8 +618,8 @@ router.get('/:id', async (req, res) => {
                ame.name as active_approver_name
         FROM capex_request cr
         LEFT JOIN users u ON u.emp_no = cr.emp_no
-        LEFT JOIN (SELECT * FROM (SELECT *, ROW_NUMBER() OVER(PARTITION BY emp_no ORDER BY id DESC) as rn FROM capex_master_employee) t WHERE rn = 1) me ON me.emp_no = cr.emp_no
-        LEFT JOIN (SELECT * FROM (SELECT *, ROW_NUMBER() OVER(PARTITION BY emp_no ORDER BY id DESC) as rn FROM capex_master_employee) t2 WHERE rn = 1) ame ON ame.emp_no = cr.active_approver_emp_no
+        LEFT JOIN capex_master_employee me ON me.emp_no = cr.emp_no
+        LEFT JOIN (SELECT emp_no, MAX(name) as name FROM capex_master_employee GROUP BY emp_no) ame ON ame.emp_no = cr.active_approver_emp_no
         LEFT JOIN capex_master_asset_type at2 ON at2.id = cr.asset_type
         LEFT JOIN capex_master_asset_group ag ON ag.id = at2.asset_group
         LEFT JOIN capex_budget_type bt ON bt.id = cr.budget_type
@@ -626,7 +628,9 @@ router.get('/:id', async (req, res) => {
         LEFT JOIN capex_master_sbu_master lsbu ON lsbu.id = cr.loc_sbu AND cr.is_loc_request = 'Y'
         LEFT JOIN capex_master_broad_function lbf ON lbf.id = cr.lcc_bfn AND cr.is_loc_request = 'Y'
         LEFT JOIN capex_master_location lloc ON (lloc.loc_code = cr.loc_location OR CAST(lloc.id AS CHAR) = cr.loc_location) AND cr.is_loc_request = 'Y'
-        WHERE cr.id = ?`,
+        WHERE cr.id = ?
+        ORDER BY me.id DESC
+        LIMIT 1`,
        [req.params.id]
     );
     if (!rows.length) return res.status(404).json({ success: false, message: 'Request not found' });
@@ -1054,6 +1058,10 @@ router.post('/', upload.array('attachments', 10), async (req, res) => {
     const chain = await getWorkflowChain(reqSbu, request_type || 'CAPEX', amount_ext_gst || 0, req.user.id, isITAsset);
     const firstRole = chain.length > 0 ? chain[0].role_key : 'Approved';
 
+    const safeInt = (v) => (v !== undefined && v !== null && String(v).trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+    const safeLocCode = isLocReq && resolvedLocCode ? String(resolvedLocCode).slice(0, 10) : null;
+    const safeLocPlant = isLocReq ? safeInt(resolvedLocPlant) : null;
+
     const [result] = await db.query(
       `INSERT INTO capex_request
        (capex_no, emp_no, budget_allocation_id, expected_date, asset_type,
@@ -1066,15 +1074,15 @@ router.post('/', upload.array('attachments', 10), async (req, res) => {
         created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
       [
-        capex_no, requesterEmpNo, final_budget_allocation_id || null, expected_date, asset_type,
+        capex_no, requesterEmpNo, safeInt(final_budget_allocation_id), expected_date, safeInt(asset_type),
         procurement, asset_name, asset_description || null, asset_justification || null,
-        asset_quantity || 1, amount_ext_gst, budget_type, request_type || 'CAPEX', costcentre || null,
+        safeInt(asset_quantity) || 1, amountVal, safeInt(budget_type) || 1, request_type || 'CAPEX', costcentre || null,
         vender_name1 || null, sap_vender_code1 || null, vender_name2 || null, sap_vender_code2 || null,
         vender_name3 || null, sap_vender_code3 || null, vender_name4 || null, sap_vender_code4 || null,
         manufacturer || null, firstRole === 'Approved' ? 'Approved' : 'Initiated', firstRole, files || null,
-        (request_type === 'BULK' ? sbu : null), (request_type === 'BULK' ? location : null),
-        isLocReq ? 'Y' : 'N', isLocReq ? (loc_sbu || null) : null, isLocReq ? (lcc_bfn || null) : null,
-        isLocReq ? (resolvedLocCode || null) : null, isLocReq ? (resolvedLocPlant || null) : null
+        (request_type === 'BULK' ? (sbu || null) : null), (request_type === 'BULK' ? (location || null) : null),
+        isLocReq ? 'Y' : null, isLocReq ? safeInt(loc_sbu) : null, isLocReq ? safeInt(lcc_bfn) : null,
+        safeLocCode, safeLocPlant
       ]
     );
 
