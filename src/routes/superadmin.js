@@ -430,14 +430,18 @@ router.post('/allocations/bulk-upload', cfoOrAdmin, async (req, res) => {
         if (btMatch) budgetTypeId = btMatch.id;
       }
 
-      // Resolve Asset Type & Asset Group
-      let atMatch = findMaster(atRows, row.asset_type, ['asset_name']);
+      // Resolve Asset Type & Asset Group (treat "ALL" or blank asset_type as wildcard NULL)
+      const isAllVal = (v) => {
+        const n = norm(v);
+        return !n || n === 'all' || n === '*' || n === 'all types' || n === 'all sbu' || n === 'all locations' || n === 'all functions';
+      };
+
+      let atMatch = isAllVal(row.asset_type) ? null : findMaster(atRows, row.asset_type, ['asset_name']);
       let agMatch = findMaster(agRows, row.asset_group, ['name']);
       if (!agMatch && atMatch) {
         agMatch = agRows.find(g => String(g.id) === String(atMatch.asset_group)) || null;
       }
       if (!agMatch) {
-        // Default IT if unspecified? Better require valid group or infer 'IT' / 'Non IT'
         const gNorm = norm(row.asset_group);
         if (gNorm === 'non it' || gNorm === 'non-it' || gNorm === 'non_it') {
           agMatch = agRows.find(g => norm(g.name).includes('non')) || agRows[1] || agRows[0];
@@ -453,24 +457,40 @@ router.post('/allocations/bulk-upload', cfoOrAdmin, async (req, res) => {
       const assetGroupId = agMatch.id;
       const assetTypeId  = atMatch ? atMatch.id : null;
 
-      // Resolve SBU, Broad Function, Location -> Budget Entity
+      // Resolve SBU, Broad Function, Location -> Budget Entity ("ALL" or blank = global wildcard NULL)
       let budgetEntityId = row.budget_entity && /^\d+$/.test(String(row.budget_entity).trim())
         ? Number(row.budget_entity)
         : null;
 
       if (!budgetEntityId) {
-        const sbuMatch = findMaster(sbuRows, row.sbu || row.sbu_id, ['sbu_name']);
-        const funMatch = findMaster(funRows, row.broad_function || row.b_func || row.bfun_id, ['b_func']);
-        const locMatch = findMaster(locRows, row.location || row.loc_id || row.loc_code, ['location', 'loc_code']);
+        const rawSbu = row.sbu ?? row.sbu_id ?? '';
+        const rawFun = row.broad_function ?? row.b_func ?? row.bfun_id ?? '';
+        const rawLoc = row.location ?? row.loc_id ?? row.loc_code ?? '';
 
-        let sbuId = sbuMatch ? sbuMatch.id : (budgetTypeId === 3 ? 11 : null);
-        let funId = funMatch ? funMatch.id : (budgetTypeId === 3 ? 999 : null);
-        let locId = locMatch ? locMatch.id : (budgetTypeId === 3 ? 999 : null);
+        const sbuIsAll = isAllVal(rawSbu);
+        const funIsAll = isAllVal(rawFun);
+        const locIsAll = isAllVal(rawLoc);
 
-        if (!sbuId && !funId && !locId) {
-          errors.push(`Row ${rowNum}: Could not match SBU "${row.sbu || ''}", Function "${row.broad_function || row.b_func || ''}", or Location "${row.location || ''}"`);
+        const sbuMatch = sbuIsAll ? null : findMaster(sbuRows, rawSbu, ['sbu_name']);
+        const funMatch = funIsAll ? null : findMaster(funRows, rawFun, ['b_func']);
+        const locMatch = locIsAll ? null : findMaster(locRows, rawLoc, ['location', 'loc_code']);
+
+        if (!sbuIsAll && !sbuMatch) {
+          errors.push(`Row ${rowNum}: Unknown SBU "${rawSbu}" (use exact SBU name or "ALL")`);
           continue;
         }
+        if (!funIsAll && !funMatch) {
+          errors.push(`Row ${rowNum}: Unknown Broad Function "${rawFun}" (use exact name or "ALL")`);
+          continue;
+        }
+        if (!locIsAll && !locMatch) {
+          errors.push(`Row ${rowNum}: Unknown Location "${rawLoc}" (use exact location/code or "ALL")`);
+          continue;
+        }
+
+        const sbuId = sbuMatch ? sbuMatch.id : null;
+        const funId = funMatch ? funMatch.id : null;
+        const locId = locMatch ? locMatch.id : null;
 
         const [existingEnt] = await db.query(
           `SELECT id FROM capex_budget_entity
@@ -494,7 +514,7 @@ router.post('/allocations/bulk-upload', cfoOrAdmin, async (req, res) => {
         }
       }
 
-      const rowYear = Number(row.year) || currentYear;
+      const rowYear = req.body.overrideYear ? currentYear : (Number(row.year) || currentYear);
       const desc    = row.description || row.remarks || '';
 
       // Upsert check: match active allocation for same entity + group + asset_type + budget_type + year
@@ -537,6 +557,73 @@ router.post('/allocations/bulk-upload', cfoOrAdmin, async (req, res) => {
   } catch (err) {
     console.error('Bulk allocation upload error:', err);
     res.status(500).json({ success: false, message: 'Failed to process bulk budget upload.' });
+  }
+});
+
+// POST /api/superadmin/allocations/copy-year - Initialize a new calendar year's budgets from an existing year
+router.post('/allocations/copy-year', cfoOrAdmin, async (req, res) => {
+  try {
+    const sourceYear = Number(req.body.sourceYear);
+    const targetYear = Number(req.body.targetYear);
+    const adjustmentPct = Number(req.body.adjustmentPct || 0);
+
+    if (!sourceYear || !targetYear || sourceYear === targetYear) {
+      return res.status(400).json({ success: false, message: 'Please provide distinct valid Source Year and Target Year' });
+    }
+
+    const [srcRows] = await db.query(
+      "SELECT * FROM capex_allocation WHERE year = ? AND status = 'Active'",
+      [sourceYear]
+    );
+    if (!srcRows.length) {
+      return res.status(404).json({ success: false, message: `No active budget allocations found for ${sourceYear}` });
+    }
+
+    let created = 0;
+    let skipped = 0;
+    const multiplier = 1 + (adjustmentPct / 100);
+
+    for (const src of srcRows) {
+      const [exists] = await db.query(
+        `SELECT id FROM capex_allocation
+         WHERE budget_entity = ? AND asset_group = ? AND COALESCE(asset_type, 0) = COALESCE(?, 0)
+           AND budget_type = ? AND year = ? AND status != 'Delete'
+         LIMIT 1`,
+        [src.budget_entity, src.asset_group, src.asset_type, src.budget_type, targetYear]
+      );
+      if (exists.length > 0) {
+        skipped++;
+        continue;
+      }
+
+      const newAmount = Math.round(Number(src.budgeted_amount || 0) * multiplier);
+      await db.query(
+        `INSERT INTO capex_allocation
+         (budget_entity, asset_group, asset_type, budget_type, budgeted_amount, committed_amount, budget_amount_consumed, year, description, created_by, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 'Active', NOW(), NOW())`,
+        [
+          src.budget_entity,
+          src.asset_group,
+          src.asset_type,
+          src.budget_type,
+          newAmount,
+          targetYear,
+          src.description || `Copied from FY ${sourceYear}`,
+          req.user?.id || null
+        ]
+      );
+      created++;
+    }
+
+    res.json({
+      success: true,
+      created,
+      skipped,
+      message: `Initialized ${created} budget allocation(s) for ${targetYear} from ${sourceYear}${skipped ? ` (${skipped} already existed)` : ''}.`
+    });
+  } catch (err) {
+    console.error('Copy year budget error:', err);
+    res.status(500).json({ success: false, message: 'Failed to copy budgets to new calendar year' });
   }
 });
 

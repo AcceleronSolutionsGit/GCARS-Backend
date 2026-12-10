@@ -153,11 +153,31 @@ async function getWorkflowChain(sbu, requestType, amount, userId, isITAsset = tr
       [flowId || 1, requestType || 'CAPEX']
     );
   }
+
+  const isOpex = String(requestType || '').toUpperCase() === 'OPEX' || Number(requestRecord?.budget_type) === 3;
+
+  // Fallback chain if no active DB workflow steps exist (matches legacy GCARS OPEX/CAPEX chain)
+  if (!steps.length) {
+    steps = [
+      { id: 0, flow_id: flowId || 1, step_order: 1, step_name: 'Supervisor Approval', role_key: 'supervisor', label: 'Direct Supervisor', amount_min: 0, amount_max: 9999999999, applies_to: 'BOTH', is_active: 1 },
+      ...(isITAsset ? [{ id: 0, flow_id: flowId || 1, step_order: 2, step_name: 'IT Head Review', role_key: 'it_admin', label: 'IT Head', amount_min: 0, amount_max: 9999999999, applies_to: 'BOTH', is_active: 1 }] : []),
+      { id: 0, flow_id: flowId || 1, step_order: 3, step_name: 'Budget Owner Approval', role_key: 'budget_owner', label: 'Budget Owner', amount_min: 0, amount_max: 9999999999, applies_to: 'BOTH', is_active: 1 },
+      { id: 0, flow_id: flowId || 1, step_order: 4, step_name: 'Accountant Review', role_key: 'accountant', label: 'Divisional Accountant', amount_min: 0, amount_max: 9999999999, applies_to: 'BOTH', is_active: 1 },
+      { id: 0, flow_id: flowId || 1, step_order: 5, step_name: 'CFO Approval', role_key: 'cfo', label: 'Chief Financial Officer', amount_min: 0, amount_max: 9999999999, applies_to: 'BOTH', is_active: 1 },
+      { id: 0, flow_id: flowId || 1, step_order: 6, step_name: 'CMD Approval', role_key: 'cmd', label: 'Managing Director', amount_min: 0, amount_max: 9999999999, applies_to: 'BOTH', is_active: 1 },
+      { id: 0, flow_id: flowId || 1, step_order: 7, step_name: 'Finance Sanction', role_key: 'finance', label: 'Finance Head', amount_min: 0, amount_max: 9999999999, applies_to: 'BOTH', is_active: 1 }
+    ];
+  }
+
   const filtered = steps.filter(s => {
     if (s.role_key === 'it_admin' && !isITAsset) {
       if (requestRecord && (requestRecord.it_approve || requestRecord.active_approver === 'it_admin')) {
         return true;
       }
+      return false;
+    }
+    // Legacy GCARS OPEX rule: OPEX goes from CFO directly to CMD, skipping CEO/leadership_review
+    if (isOpex && (s.role_key === 'ceo' || s.role_key === 'leadership_review')) {
       return false;
     }
     return Number(amount) >= Number(s.amount_min) && Number(amount) <= Number(s.amount_max);
@@ -194,15 +214,18 @@ async function getWorkflowChain(sbu, requestType, amount, userId, isITAsset = tr
 async function determineSpecificApprover(requestId, roleKey) {
   const [reqs] = await db.query(`
     SELECT cr.*, 
-           COALESCE(cr.target_sbu, me.sbu, 'All') as requester_sbu, 
-           COALESCE(me.b_func, 'All') as requester_bfun, 
-           me.b_func_id as requester_bfun_id, 
-           me.sbu_id,
-           me.location_id,
+           COALESCE(lsbu.sbu_name, cr.target_sbu, me.sbu, 'All') as requester_sbu, 
+           COALESCE(lbf.b_func, me.b_func, 'All') as requester_bfun, 
+           COALESCE(cr.lcc_bfn, me.b_func_id) as requester_bfun_id, 
+           COALESCE(cr.loc_sbu, me.sbu_id) as sbu_id,
+           COALESCE(lloc.id, me.location_id) as location_id,
            COALESCE(me.rpt_code, NULL) as supervisor, 
            at.asset_group as group_id, ag.name as group_name
     FROM capex_request cr
-    LEFT JOIN capex_master_employee me ON me.emp_no = cr.emp_no
+    LEFT JOIN (SELECT * FROM (SELECT *, ROW_NUMBER() OVER(PARTITION BY emp_no ORDER BY id DESC) as rn FROM capex_master_employee) t WHERE rn = 1) me ON me.emp_no = cr.emp_no
+    LEFT JOIN capex_master_sbu_master lsbu ON lsbu.id = cr.loc_sbu AND cr.is_loc_request = 'Y'
+    LEFT JOIN capex_master_broad_function lbf ON lbf.id = cr.lcc_bfn AND cr.is_loc_request = 'Y'
+    LEFT JOIN capex_master_location lloc ON (lloc.loc_code = cr.loc_location OR CAST(lloc.id AS CHAR) = cr.loc_location) AND cr.is_loc_request = 'Y'
     LEFT JOIN capex_master_asset_type at ON at.id = cr.asset_type
     LEFT JOIN capex_master_asset_group ag ON ag.id = at.asset_group
     WHERE cr.id = ?
@@ -388,27 +411,40 @@ router.get('/', async (req, res) => {
     let where = 'WHERE 1=1';
     const params = [];
 
-    // Apply view filters
+    // Apply view filters (strict scoping: role-queue match only applies when active_approver_emp_no is unassigned)
+    const userRolesLower = [req.user.user_type, ...(req.user.roles || [])]
+      .filter(Boolean)
+      .map(r => String(r).toLowerCase());
+    if (userRolesLower.includes('it_head') && !userRolesLower.includes('it_admin')) {
+      userRolesLower.push('it_admin');
+    }
+
     if (view === 'my_requests') {
       where += ` AND cr.emp_no = ?`;
       params.push(req.user.emp_no);
     } else if (view === 'to_approve') {
-      const userRoles = [req.user.user_type, ...(req.user.roles || [])];
-      where += ` AND (cr.active_approver_emp_no = ? OR cr.active_approver IN (?)) AND cr.status IN ('Pending', 'Initiated')`;
-      params.push(req.user.emp_no, userRoles);
+      where += ` AND (
+        cr.active_approver_emp_no = ?
+        OR ((cr.active_approver_emp_no IS NULL OR cr.active_approver_emp_no = '') AND LOWER(cr.active_approver) IN (?))
+      ) AND cr.status IN ('Pending', 'Initiated', 'IN PROGRESS')`;
+      params.push(req.user.emp_no, userRolesLower.length ? userRolesLower : ['__none__']);
     } else if (view === 'history') {
-      where += ` AND EXISTS (SELECT 1 FROM capex_request_track crt WHERE crt.capex_request_id = cr.id AND crt.emp_no = ? AND crt.status != 'Initiated')`;
-      params.push(req.user.emp_no);
+      if (!isAdmin) {
+        where += ` AND (
+          cr.emp_no = ?
+          OR EXISTS (SELECT 1 FROM capex_request_track crt WHERE crt.capex_request_id = cr.id AND crt.emp_no = ?)
+        )`;
+        params.push(req.user.emp_no, req.user.emp_no);
+      }
     } else if (!isAdmin) {
-      // Default for regular user: combination of all
-      const userRoles = [req.user.user_type, ...(req.user.roles || [])];
+      // Uniform default for regular users: ONLY requests raised by them, pending their approval, or previously acted on by them
       where += ` AND (
         cr.emp_no = ? 
         OR cr.active_approver_emp_no = ? 
-        OR cr.active_approver IN (?)
+        OR ((cr.active_approver_emp_no IS NULL OR cr.active_approver_emp_no = '') AND LOWER(cr.active_approver) IN (?))
         OR EXISTS (SELECT 1 FROM capex_request_track crt WHERE crt.capex_request_id = cr.id AND crt.emp_no = ?)
       )`;
-      params.push(req.user.emp_no, req.user.emp_no, userRoles, req.user.emp_no);
+      params.push(req.user.emp_no, req.user.emp_no, userRolesLower.length ? userRolesLower : ['__none__'], req.user.emp_no);
     }
 
     if (status) { where += ' AND cr.status = ?'; params.push(status); }
@@ -465,14 +501,42 @@ router.get('/', async (req, res) => {
       'leadership_review': 'Leadership Review'
     };
 
-    const augmentedRows = rows.map(r => ({
-      ...r,
-      requester_name: empMap[r.emp_no]?.name || r.emp_no || '',
-      sbu: empMap[r.emp_no]?.sbu || '',
-      location: empMap[r.emp_no]?.location || '',
-      active_approver_name: empMap[r.active_approver_emp_no]?.name || r.active_approver_emp_no || '',
-      active_approver_friendly: ROLE_NAMES[r.active_approver] || r.active_approver
-    }));
+    // Batch hydrate multi-asset items so asset names always show in list views
+    const rowIds = rows.map(r => r.id).filter(Boolean);
+    const itemsMap = {};
+    if (rowIds.length > 0) {
+      const [itemRows] = await db.query(
+        `SELECT cri.capex_request_id, cri.asset_name, at2.asset_name as asset_type_name
+         FROM capex_request_items cri
+         LEFT JOIN capex_master_asset_type at2 ON at2.id = cri.asset_type
+         WHERE cri.capex_request_id IN (?)
+         ORDER BY cri.id ASC`,
+        [rowIds]
+      );
+      itemRows.forEach(it => {
+        if (!itemsMap[it.capex_request_id]) itemsMap[it.capex_request_id] = [];
+        itemsMap[it.capex_request_id].push(it);
+      });
+    }
+
+    const augmentedRows = rows.map(r => {
+      const reqItems = itemsMap[r.id] || [];
+      const itemNames = reqItems.map(i => i.asset_name || i.asset_type_name).filter(Boolean);
+      const resolvedAssetName = (r.asset_name && String(r.asset_name).trim())
+        ? r.asset_name
+        : (itemNames.length > 0 ? itemNames.join(', ') : (r.asset_type_display || 'Unnamed Asset'));
+      return {
+        ...r,
+        asset_name: resolvedAssetName,
+        items_count: reqItems.length,
+        items_summary: itemNames,
+        requester_name: empMap[r.emp_no]?.name || r.emp_no || '',
+        sbu: empMap[r.emp_no]?.sbu || '',
+        location: empMap[r.emp_no]?.location || '',
+        active_approver_name: empMap[r.active_approver_emp_no]?.name || r.active_approver_emp_no || '',
+        active_approver_friendly: ROLE_NAMES[r.active_approver] || r.active_approver
+      };
+    });
 
     res.json({ success: true, data: augmentedRows, total, page: Number(page), limit: Number(limit) });
   } catch (err) {
@@ -515,12 +579,17 @@ router.get('/:id', async (req, res) => {
   try {
      const [rows] = await db.query(
         `SELECT cr.*, u.id as requester_id, me.name as requester_name, me.grade, me.sbu, me.b_func, me.sbu_id,
-               me.b_func_id as requester_bfun_id,
+               me.b_func_id as requester_bfun_id, me.location_id as requester_location_id,
                me.location, me.desg, me.email as requester_email,
                ag.name as asset_group_name, at2.asset_name as asset_type_display,
                at2.asset_group as asset_group_id,
                bt.budget_type as budget_type_name,
-               al.budgeted_amount, al.budget_amount_consumed, al.committed_amount,
+               al.budgeted_amount, al.budget_amount_consumed, al.committed_amount, al.year as allocation_year,
+               be.entity_name as budget_entity_name,
+               lsbu.sbu_name as loc_sbu_name,
+               lbf.b_func as loc_bfun_name,
+               lloc.location as loc_location_name,
+               lloc.id as loc_location_id,
                ame.name as active_approver_name
         FROM capex_request cr
         LEFT JOIN users u ON u.emp_no = cr.emp_no
@@ -530,6 +599,10 @@ router.get('/:id', async (req, res) => {
         LEFT JOIN capex_master_asset_group ag ON ag.id = at2.asset_group
         LEFT JOIN capex_budget_type bt ON bt.id = cr.budget_type
         LEFT JOIN capex_allocation al ON al.id = cr.budget_allocation_id
+        LEFT JOIN capex_budget_entity be ON be.id = al.budget_entity
+        LEFT JOIN capex_master_sbu_master lsbu ON lsbu.id = cr.loc_sbu AND cr.is_loc_request = 'Y'
+        LEFT JOIN capex_master_broad_function lbf ON lbf.id = cr.lcc_bfn AND cr.is_loc_request = 'Y'
+        LEFT JOIN capex_master_location lloc ON (lloc.loc_code = cr.loc_location OR CAST(lloc.id AS CHAR) = cr.loc_location) AND cr.is_loc_request = 'Y'
         WHERE cr.id = ?`,
        [req.params.id]
     );
@@ -537,9 +610,12 @@ router.get('/:id', async (req, res) => {
     const request = rows[0];
 
     const isAdmin = ['admin', 'superadmin', 'super_admin'].includes(req.user.user_type) || req.user.roles?.some(r => ['admin', 'superadmin', 'super_admin'].includes(r));
-    const isOwner = request.emp_no === req.user.emp_no;
-    const userRoles = [req.user.user_type, ...(req.user.roles || [])];
-    const isApprover = (request.active_approver_emp_no && String(request.active_approver_emp_no) === String(req.user.emp_no)) || userRoles.includes(request.active_approver);
+    const isOwner = String(request.emp_no) === String(req.user.emp_no);
+    const userRolesLower = [req.user.user_type, ...(req.user.roles || [])].filter(Boolean).map(r => String(r).toLowerCase());
+    if (userRolesLower.includes('it_head') && !userRolesLower.includes('it_admin')) userRolesLower.push('it_admin');
+    const hasAssignedApprover = request.active_approver_emp_no && String(request.active_approver_emp_no).trim() !== '';
+    const isApprover = (hasAssignedApprover && String(request.active_approver_emp_no) === String(req.user.emp_no))
+      || (!hasAssignedApprover && userRolesLower.includes(String(request.active_approver || '').toLowerCase()));
     const [trackRows] = await db.query('SELECT id FROM capex_request_track WHERE capex_request_id = ? AND emp_no = ? LIMIT 1', [request.id, req.user.emp_no]);
     const inTrack = trackRows.length > 0;
     
@@ -676,8 +752,78 @@ router.get('/:id', async (req, res) => {
        }
     }
 
-    // Get Items for Multi-Asset
-    const [items] = await db.query('SELECT * FROM capex_request_items WHERE capex_request_id = ?', [req.params.id]);
+    // Get Items for Multi-Asset (with resolved asset type & group names)
+    const [items] = await db.query(
+      `SELECT cri.*, at2.asset_name as asset_type_name, ag.name as asset_group_name
+       FROM capex_request_items cri
+       LEFT JOIN capex_master_asset_type at2 ON at2.id = cri.asset_type
+       LEFT JOIN capex_master_asset_group ag ON ag.id = at2.asset_group
+       WHERE cri.capex_request_id = ?
+       ORDER BY cri.id ASC`,
+      [req.params.id]
+    );
+
+    // Ensure asset_name is always populated for multi-asset requests
+    if ((!request.asset_name || !String(request.asset_name).trim()) && items.length > 0) {
+      request.asset_name = items.map(i => i.asset_name || i.asset_type_name).filter(Boolean).join(', ');
+    }
+
+    // Compute Available Budget for this asset (use linked allocation, or fallback to active matching allocation)
+    let availableBudgetInfo = null;
+    if (request.budgeted_amount !== null && request.budgeted_amount !== undefined) {
+      const budgeted = Number(request.budgeted_amount || 0);
+      const committed = Number(request.committed_amount || 0);
+      const consumed = Number(request.budget_amount_consumed || 0);
+      availableBudgetInfo = {
+        allocation_id: request.budget_allocation_id,
+        entity_name: request.budget_entity_name || 'Assigned Budget Allocation',
+        year: request.allocation_year || new Date(request.created_at || Date.now()).getFullYear(),
+        budgeted_amount: budgeted,
+        committed_amount: committed,
+        consumed_amount: consumed,
+        available_amount: budgeted - committed - consumed,
+        is_fallback: false
+      };
+    } else {
+      const effSbuId = request.is_loc_request === 'Y' ? (request.loc_sbu || request.sbu_id) : request.sbu_id;
+      const effBfunId = request.is_loc_request === 'Y' ? (request.lcc_bfn || request.requester_bfun_id) : request.requester_bfun_id;
+      const effLocId = request.is_loc_request === 'Y' ? (request.loc_location_id || request.requester_location_id) : request.requester_location_id;
+      const reqYear = new Date(request.created_at || Date.now()).getFullYear();
+
+      const [fallbackAllocs] = await db.query(
+        `SELECT ca.id, ca.budgeted_amount, ca.committed_amount, ca.budget_amount_consumed, ca.year,
+                be.entity_name, at2.asset_name as alloc_asset_type_name
+         FROM capex_allocation ca
+         JOIN capex_budget_entity be ON be.id = ca.budget_entity
+         LEFT JOIN capex_master_asset_type at2 ON at2.id = ca.asset_type
+         WHERE ca.status = 'Active'
+           AND ca.year = ?
+           AND (be.sbu_id = ? OR be.sbu_id IS NULL)
+           AND (be.b_fun_id = ? OR be.b_fun_id IS NULL)
+           AND (be.loc_id = ? OR be.loc_id IS NULL)
+           AND (ca.asset_type = ? OR ca.asset_type IS NULL)
+         ORDER BY (ca.asset_type = ?) DESC, (be.sbu_id IS NOT NULL) DESC, (be.b_fun_id IS NOT NULL) DESC, (be.loc_id IS NOT NULL) DESC, ca.id DESC
+         LIMIT 1`,
+        [reqYear, effSbuId || null, effBfunId || null, effLocId || null, request.asset_type || null, request.asset_type || 0]
+      );
+      if (fallbackAllocs.length > 0) {
+        const fa = fallbackAllocs[0];
+        const budgeted = Number(fa.budgeted_amount || 0);
+        const committed = Number(fa.committed_amount || 0);
+        const consumed = Number(fa.budget_amount_consumed || 0);
+        availableBudgetInfo = {
+          allocation_id: fa.id,
+          entity_name: fa.entity_name || 'Department Budget Pool',
+          asset_type_name: fa.alloc_asset_type_name || 'All Assets',
+          year: fa.year,
+          budgeted_amount: budgeted,
+          committed_amount: committed,
+          consumed_amount: consumed,
+          available_amount: budgeted - committed - consumed,
+          is_fallback: true
+        };
+      }
+    }
 
     res.json({ success: true, data: { 
       ...request, 
@@ -686,6 +832,7 @@ router.get('/:id', async (req, res) => {
       notifications, 
       workflow_chain: augmentedChain, 
       currentApproverDetails,
+      available_budget_info: availableBudgetInfo,
       active_approver_friendly: ROLE_NAMES[request.active_approver] || request.active_approver
     } });
   } catch (err) {
@@ -703,7 +850,8 @@ router.post('/', upload.array('attachments', 10), async (req, res) => {
       amount_ext_gst, budget_type, request_type, costcentre,
       vender_name1, sap_vender_code1, vender_name2, sap_vender_code2,
       vender_name3, sap_vender_code3, vender_name4, sap_vender_code4,
-      manufacturer, items = [], sbu, location, allow_non_budgeted
+      manufacturer, items = [], sbu, location, allow_non_budgeted,
+      is_loc_request, loc_sbu, lcc_bfn, loc_location, loc_plant, loc_id
     } = req.body;
 
     // Parse multi-asset items upfront so summary fields can be derived if omitted
@@ -756,10 +904,29 @@ router.post('/', upload.array('attachments', 10), async (req, res) => {
     const isPrivileged = ['admin', 'superadmin', 'super_admin', 'cfo', 'finance'].includes(req.user.user_type) ||
                          req.user.roles?.some(r => ['admin', 'superadmin', 'super_admin', 'cfo', 'finance', 'finance_admin'].includes(r));
 
-    const [empRows] = await db.query('SELECT sbu_id, b_func_id, location_id FROM capex_master_employee WHERE emp_no = ?', [req.user.emp_no]);
-    if (empRows.length > 0) {
-      const { sbu_id, b_func_id, location_id } = empRows[0];
+    const isLocReq = String(is_loc_request || '').toUpperCase() === 'Y' || is_loc_request === true || String(is_loc_request) === '1';
+    let resolvedLocCode = loc_location || null;
+    let resolvedLocPlant = loc_plant || null;
+    let resolvedLocId = loc_id ? Number(loc_id) : null;
 
+    if (isLocReq && (resolvedLocId || resolvedLocCode)) {
+      const [locRows] = await db.query(
+        'SELECT id, loc_code, plant, location FROM capex_master_location WHERE id = ? OR loc_code = ? LIMIT 1',
+        [resolvedLocId || 0, resolvedLocCode || '']
+      );
+      if (locRows.length > 0) {
+        resolvedLocId = locRows[0].id;
+        resolvedLocCode = locRows[0].loc_code || String(locRows[0].id);
+        if (!resolvedLocPlant) resolvedLocPlant = locRows[0].plant || null;
+      }
+    }
+
+    const [empRows] = await db.query('SELECT sbu_id, b_func_id, location_id FROM capex_master_employee WHERE emp_no = ?', [req.user.emp_no]);
+    const effSbuId = isLocReq && loc_sbu ? Number(loc_sbu) : empRows[0]?.sbu_id;
+    const effBfunId = isLocReq && lcc_bfn ? Number(lcc_bfn) : empRows[0]?.b_func_id;
+    const effLocId = isLocReq && resolvedLocId ? resolvedLocId : empRows[0]?.location_id;
+
+    if (effSbuId || effBfunId || effLocId) {
       if (!final_budget_allocation_id && Number(budget_type) !== 2) {
         const [allocRows] = await db.query(
           `SELECT ca.id FROM capex_allocation ca 
@@ -770,19 +937,19 @@ router.post('/', upload.array('attachments', 10), async (req, res) => {
              AND (? IS NULL OR ca.budget_type = ?)
              AND ca.status = 'Active'
            ORDER BY (ca.asset_type = ?) DESC, (be.sbu_id IS NOT NULL) DESC, (be.b_fun_id IS NOT NULL) DESC, (be.loc_id IS NOT NULL) DESC LIMIT 1`,
-          [sbu_id, b_func_id, location_id, budget_type || null, budget_type || null, asset_type]
+          [effSbuId || null, effBfunId || null, effLocId || null, budget_type || null, budget_type || null, asset_type]
         );
         if (allocRows.length > 0) {
           final_budget_allocation_id = allocRows[0].id;
         }
       }
 
-      if (final_budget_allocation_id && !isPrivileged) {
+      if (final_budget_allocation_id && !isPrivileged && !isLocReq) {
         const [allocRows] = await db.query(
           `SELECT ca.id FROM capex_allocation ca 
            JOIN capex_budget_entity be ON be.id = ca.budget_entity 
            WHERE ca.id = ? AND (be.sbu_id = ? OR be.sbu_id IS NULL) AND (be.b_fun_id = ? OR be.b_fun_id IS NULL) AND (be.loc_id = ? OR be.loc_id IS NULL)`,
-          [final_budget_allocation_id, sbu_id, b_func_id, location_id]
+          [final_budget_allocation_id, effSbuId || null, effBfunId || null, effLocId || null]
         );
         if (allocRows.length === 0) {
           return res.status(403).json({ success: false, message: 'Invalid budget allocation selected for your department.' });
@@ -790,8 +957,10 @@ router.post('/', upload.array('attachments', 10), async (req, res) => {
       }
     }
 
-    // Run quarterly budget check only when a budgeted allocation is linked and not explicitly Non-Budgeted (id=2)
-    if (final_budget_allocation_id && Number(budget_type) !== 2) {
+    const isOpexRequest = Number(budget_type) === 3 || String(request_type || '').toUpperCase() === 'OPEX';
+
+    // Run quarterly budget check only for Budgeted CAPEX (legacy GCARS: OPEX and Non-Budgeted are never blocked for budget overflow)
+    if (final_budget_allocation_id && Number(budget_type) !== 2 && !isOpexRequest) {
       const qCheck = await checkQuarterlyBudget(final_budget_allocation_id, amountVal);
       if (!qCheck.allowed) {
         if (String(allow_non_budgeted) === '1') {
@@ -841,8 +1010,9 @@ router.post('/', upload.array('attachments', 10), async (req, res) => {
         vender_name1, sap_vender_code1, vender_name2, sap_vender_code2,
         vender_name3, sap_vender_code3, vender_name4, sap_vender_code4,
         manufacturer, status, active_approver, quotation, target_sbu, target_location,
+        is_loc_request, loc_sbu, lcc_bfn, loc_location, loc_plant,
         created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
       [
         capex_no, requesterEmpNo, final_budget_allocation_id || null, expected_date, asset_type,
         procurement, asset_name, asset_description || null, asset_justification || null,
@@ -850,7 +1020,9 @@ router.post('/', upload.array('attachments', 10), async (req, res) => {
         vender_name1 || null, sap_vender_code1 || null, vender_name2 || null, sap_vender_code2 || null,
         vender_name3 || null, sap_vender_code3 || null, vender_name4 || null, sap_vender_code4 || null,
         manufacturer || null, firstRole === 'Approved' ? 'Approved' : 'Initiated', firstRole, files || null,
-        (request_type === 'BULK' ? sbu : null), (request_type === 'BULK' ? location : null)
+        (request_type === 'BULK' ? sbu : null), (request_type === 'BULK' ? location : null),
+        isLocReq ? 'Y' : 'N', isLocReq ? (loc_sbu || null) : null, isLocReq ? (lcc_bfn || null) : null,
+        isLocReq ? (resolvedLocCode || null) : null, isLocReq ? (resolvedLocPlant || null) : null
       ]
     );
 
@@ -889,7 +1061,7 @@ router.post('/', upload.array('attachments', 10), async (req, res) => {
       }
     }
 
-    if (final_budget_allocation_id) {
+    if (final_budget_allocation_id && !isOpexRequest) {
        await db.query('UPDATE capex_allocation SET committed_amount = committed_amount + ? WHERE id = ?', [amountVal, final_budget_allocation_id]);
     }
 
@@ -946,10 +1118,12 @@ router.post('/:id/approve', async (req, res) => {
 
     // SEC-01 & BUG-03: Turn order guard & strict authorization check
     const isAdmin = ['admin', 'superadmin', 'super_admin'].includes(req.user.user_type) || req.user.roles?.some(r => ['admin', 'superadmin', 'super_admin'].includes(r));
-    const userRoles = [req.user.user_type, ...(req.user.roles || [])];
-    const isDesignatedEmp = request.active_approver_emp_no && String(request.active_approver_emp_no) === String(req.user.emp_no);
-    const isRoleMatch = userRoles.includes(request.active_approver) || (request.active_approver === 'it_admin' && userRoles.includes('it_head'));
-    const isAuthorized = isAdmin || (request.active_approver_emp_no ? (isDesignatedEmp || isRoleMatch) : isRoleMatch);
+    const userRolesLower = [req.user.user_type, ...(req.user.roles || [])].filter(Boolean).map(r => String(r).toLowerCase());
+    if (userRolesLower.includes('it_head') && !userRolesLower.includes('it_admin')) userRolesLower.push('it_admin');
+    const hasAssignedApprover = request.active_approver_emp_no && String(request.active_approver_emp_no).trim() !== '';
+    const isDesignatedEmp = hasAssignedApprover && String(request.active_approver_emp_no) === String(req.user.emp_no);
+    const isRoleMatch = userRolesLower.includes(String(request.active_approver || '').toLowerCase());
+    const isAuthorized = isAdmin || (hasAssignedApprover ? isDesignatedEmp : isRoleMatch);
 
     if (!isAuthorized) {
        await connection.rollback();
@@ -974,7 +1148,11 @@ router.post('/:id/approve', async (req, res) => {
     let nextStep = currentIndex >= 0 && currentIndex < chain.length - 1 ? chain[currentIndex + 1] : null;
     let nextLevel = nextStep ? nextStep.role_key : 'Approved';
 
-    if (isITAsset && approveLevel === 'budget_owner') {
+    const isOpexReq = Number(request.budget_type) === 3 || String(request.request_type || '').toUpperCase() === 'OPEX';
+
+    if (isOpexReq && approveLevel === 'cfo' && (nextLevel === 'ceo' || nextLevel === 'leadership_review')) {
+       nextLevel = 'cmd';
+    } else if (isITAsset && approveLevel === 'budget_owner' && !isOpexReq) {
        if (req.body.forwardToLeadership) {
           nextLevel = 'leadership_review';
        } else {
@@ -1035,15 +1213,37 @@ router.post('/:id/approve', async (req, res) => {
          }
        }
        
-       let assetNo = req.body.asset_no;
-       if (!assetNo) {
-          // Auto-generate a mock SAP asset code for the test environment
-          const prefix = isITAsset ? '10' : '20';
-          const randomPart = Math.floor(10000000 + Math.random() * 90000000); // 8 digits
-          assetNo = `${prefix}${randomPart}`;
+       // Generate Sanction Number if not yet assigned (legacy format: CYYYYMMNNN)
+       if (!request.sanction_no) {
+         const ym = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
+         const [sSeqRows] = await connection.query(
+           "SELECT MAX(CAST(SUBSTRING(sanction_no, 8) AS UNSIGNED)) as max_seq FROM capex_request WHERE sanction_no LIKE ?",
+           [`C${ym}%`]
+         );
+         const nextSeq = (Number(sSeqRows[0]?.max_seq) || 0) + 1;
+         const sanctionNo = `C${ym}${String(nextSeq).padStart(3, '0')}`;
+         updateFields.push(`sanction_no = ?`);
+         updateParams.push(sanctionNo);
        }
-       updateFields.push(`asset_no = ?`, `asset_generate_status = ?`);
-       updateParams.push(assetNo, 'Generated');
+
+       const finalIsOpex = isOpexReq || Number(newBudgetType) === 3;
+       let assetNo = req.body.asset_no;
+       if (!finalIsOpex) {
+         if (!assetNo) {
+            // Auto-generate a mock SAP asset code for the test environment
+            const prefix = isITAsset ? '10' : '20';
+            const randomPart = Math.floor(10000000 + Math.random() * 90000000); // 8 digits
+            assetNo = `${prefix}${randomPart}`;
+         }
+         updateFields.push(`asset_no = ?`, `asset_generate_status = ?`);
+         updateParams.push(assetNo, 'Generated');
+       } else if (assetNo) {
+         updateFields.push(`asset_no = ?`, `asset_generate_status = ?`);
+         updateParams.push(assetNo, 'Generated');
+       } else {
+         updateFields.push(`asset_generate_status = ?`);
+         updateParams.push('N/A (OPEX)');
+       }
     }
 
     const isFinal = nextLevel === 'Approved';
@@ -1250,10 +1450,12 @@ router.post('/:id/reject', async (req, res) => {
 
     // SEC-01 & BUG-03: Turn order guard & strict authorization check
     const isAdmin = ['admin', 'superadmin', 'super_admin'].includes(req.user.user_type) || req.user.roles?.some(r => ['admin', 'superadmin', 'super_admin'].includes(r));
-    const userRoles = [req.user.user_type, ...(req.user.roles || [])];
-    const isDesignatedEmp = request.active_approver_emp_no && String(request.active_approver_emp_no) === String(req.user.emp_no);
-    const isRoleMatch = userRoles.includes(request.active_approver) || (request.active_approver === 'it_admin' && userRoles.includes('it_head'));
-    const isAuthorized = isAdmin || (request.active_approver_emp_no ? (isDesignatedEmp || isRoleMatch) : isRoleMatch);
+    const userRolesLower = [req.user.user_type, ...(req.user.roles || [])].filter(Boolean).map(r => String(r).toLowerCase());
+    if (userRolesLower.includes('it_head') && !userRolesLower.includes('it_admin')) userRolesLower.push('it_admin');
+    const hasAssignedApprover = request.active_approver_emp_no && String(request.active_approver_emp_no).trim() !== '';
+    const isDesignatedEmp = hasAssignedApprover && String(request.active_approver_emp_no) === String(req.user.emp_no);
+    const isRoleMatch = userRolesLower.includes(String(request.active_approver || '').toLowerCase());
+    const isAuthorized = isAdmin || (hasAssignedApprover ? isDesignatedEmp : isRoleMatch);
 
     if (!isAuthorized) {
        await connection.rollback();

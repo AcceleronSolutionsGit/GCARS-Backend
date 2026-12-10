@@ -55,9 +55,11 @@ router.get('/dashboard-summary', async (req, res) => {
                     req.user?.roles?.some(r => ORG_REPORT_ROLES.includes(r));
     const empNo   = req.user?.emp_no || '';
 
-    // Non-privileged users are scoped to their own requests or approvals
-    const userFilter = isAdmin ? '' : ' AND (cr.emp_no = ? OR cr.active_approver_emp_no = ?)';
-    const userParams = isAdmin ? [year] : [year, empNo, empNo];
+    // Non-privileged users are scoped to their own requests, pending approvals, or previously acted-on requests
+    const userFilter = isAdmin
+      ? ''
+      : ' AND (cr.emp_no = ? OR cr.active_approver_emp_no = ? OR EXISTS (SELECT 1 FROM capex_request_track crt WHERE crt.capex_request_id = cr.id AND crt.emp_no = ?))';
+    const userParams = isAdmin ? [year] : [year, empNo, empNo, empNo];
 
     // ── Core KPI aggregation ──────────────────────────────────
     const [sRows] = await db.query(
@@ -141,21 +143,21 @@ router.get('/all-requests', async (req, res) => {
   try {
     const { status, year, sbu, request_type, search = '' } = req.query;
 
-    const ORG_REPORT_ROLES = ['admin', 'superadmin', 'super_admin', 'finance', 'finance_admin', 'cfo', 'cmd', 'accountant', 'report_view', 'budget_owner'];
+    const ORG_REPORT_ROLES = ['admin', 'superadmin', 'super_admin', 'finance', 'finance_admin', 'cfo', 'cmd', 'report_view'];
     const canViewAll = ORG_REPORT_ROLES.includes(req.user?.user_type) ||
                        req.user?.roles?.some(r => ORG_REPORT_ROLES.includes(r));
 
     let where  = 'WHERE 1=1';
     const params = [];
 
-    // Non-privileged scope: requester, active approver (by emp_no or role), or prior track participant
+    // Non-privileged scope: requester, active approver (strict emp_no match; role match only if unassigned), or prior track participant
     if (!canViewAll) {
       const empNo = req.user?.emp_no || '__NONE__';
-      const userRoles = [req.user?.user_type, ...(req.user?.roles || [])].filter(Boolean);
+      const userRoles = [req.user?.user_type, ...(req.user?.roles || [])].filter(Boolean).map(r => String(r).toLowerCase());
       where += ` AND (
         cr.emp_no = ?
         OR cr.active_approver_emp_no = ?
-        ${userRoles.length ? 'OR cr.active_approver IN (?)' : ''}
+        ${userRoles.length ? "OR ((cr.active_approver_emp_no IS NULL OR cr.active_approver_emp_no = '') AND LOWER(cr.active_approver) IN (?))" : ''}
         OR EXISTS (SELECT 1 FROM capex_request_track crt WHERE crt.capex_request_id = cr.id AND crt.emp_no = ?)
       )`;
       if (userRoles.length) {

@@ -262,6 +262,7 @@ router.get('/allocations', async (req, res) => {
     const {
       budget_entity, asset_type, year, budget_type,
       target_sbu, target_location,
+      loc_sbu, loc_bfn, loc_id,
     } = req.query;
 
     const ADMIN_ROLES = ['admin', 'superadmin', 'super_admin'];
@@ -280,11 +281,16 @@ router.get('/allocations', async (req, res) => {
 
     // Optional hard filters
     if (budget_entity) { q += ' AND ca.budget_entity = ?'; params.push(budget_entity); }
-    if (asset_type)    { q += ' AND ca.asset_type = ?';    params.push(asset_type); }
+    if (asset_type)    { q += ' AND (ca.asset_type = ? OR ca.asset_type IS NULL)'; params.push(asset_type); }
     if (year)          { q += ' AND ca.year = ?';          params.push(year); }
     if (budget_type)   { q += ' AND ca.budget_type = ?';   params.push(budget_type); }
 
-    if (isAdmin && (target_sbu || target_location)) {
+    if (loc_sbu || loc_bfn || loc_id) {
+      // Location Request flow: scope to the selected SBU / Broad Function / Location
+      if (loc_sbu) { q += ' AND (be.sbu_id = ? OR be.sbu_id IS NULL)'; params.push(loc_sbu); }
+      if (loc_bfn) { q += ' AND (be.b_fun_id = ? OR be.b_fun_id IS NULL)'; params.push(loc_bfn); }
+      if (loc_id)  { q += ' AND (be.loc_id = ? OR be.loc_id IS NULL)'; params.push(loc_id); }
+    } else if (isAdmin && (target_sbu || target_location)) {
       // Admin bulk-request: resolve SBU and Location names to IDs for accurate filtering
       const [sbuRows] = await db.query('SELECT id FROM capex_master_sbu_master WHERE sbu_name = ? LIMIT 1', [target_sbu]);
       const [locRows] = await db.query('SELECT id FROM capex_master_location WHERE location = ? LIMIT 1', [target_location]);
