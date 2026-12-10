@@ -325,37 +325,41 @@ router.post('/allocations', cfoOrAdmin, async (req, res) => {
     if (budget_type == 3) {
       if (!sbu_id) sbu_id = 11;
       if (!bfun_id) bfun_id = 999;
-      if (!loc_id) loc_id = 999;
     }
 
-    if (!budget_entity && sbu_id && bfun_id && loc_id) {
-      // Find or create entity
+    const finalLocId = loc_id ? loc_id : null;
+
+    if (!budget_entity && sbu_id && bfun_id) {
+      // Find or create entity (Location is optional; NULL = All Locations)
       const [existing] = await db.query(
-        "SELECT id FROM capex_budget_entity WHERE sbu_id = ? AND b_fun_id = ? AND loc_id = ? AND status != 'Delete'",
-        [sbu_id, bfun_id, loc_id]
+        "SELECT id FROM capex_budget_entity WHERE sbu_id = ? AND b_fun_id = ? AND COALESCE(loc_id, 0) = COALESCE(?, 0) AND status != 'Delete'",
+        [sbu_id, bfun_id, finalLocId]
       );
 
       if (existing.length > 0) {
         budget_entity = existing[0].id;
       } else {
         // Create new entity
-        // Get names for entity_name
         const [[sbu]] = await db.query("SELECT sbu_name FROM capex_master_sbu_master WHERE id = ?", [sbu_id]);
         const [[fun]] = await db.query("SELECT b_func FROM capex_master_broad_function WHERE id = ?", [bfun_id]);
-        const [[loc]] = await db.query("SELECT location FROM capex_master_location WHERE id = ?", [loc_id]);
+        let loc = null;
+        if (finalLocId) {
+          const [[locRow]] = await db.query("SELECT location FROM capex_master_location WHERE id = ?", [finalLocId]);
+          loc = locRow;
+        }
         
-        const entityName = `${sbu?.sbu_name || 'SBU'} - ${fun?.b_func || 'FUN'} - ${loc?.location || 'LOC'}`;
+        const entityName = `${sbu?.sbu_name || 'SBU'} - ${fun?.b_func || 'FUN'} - ${loc?.location || 'ALL'}`;
         
         const [entResult] = await db.query(
           "INSERT INTO capex_budget_entity (entity_name, sbu_id, b_fun_id, loc_id, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'Active', NOW(), NOW())",
-          [entityName, sbu_id, bfun_id, loc_id]
+          [entityName, sbu_id, bfun_id, finalLocId]
         );
         budget_entity = entResult.insertId;
       }
     }
 
     if (!budget_entity) {
-      return res.status(400).json({ success: false, message: 'Budget Entity or SBU/Function/Location combination required' });
+      return res.status(400).json({ success: false, message: 'Budget Entity or SBU & Broad Function combination required' });
     }
 
     const [result] = await db.query(
