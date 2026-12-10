@@ -602,7 +602,16 @@ router.post('/allocations/copy-year', financeHeadOnly, async (req, res) => {
     }
 
     let created = 0;
-    let skipped = 0;
+    let reset = 0;
+
+    // Reset all existing active allocations in targetYear to ₹0
+    const [resetRes] = await db.query(
+      `UPDATE capex_allocation
+       SET budgeted_amount = 0, committed_amount = 0, budget_amount_consumed = 0, updated_at = NOW()
+       WHERE year = ? AND status != 'Delete'`,
+      [targetYear]
+    );
+    reset = resetRes.affectedRows || 0;
 
     for (const src of srcRows) {
       const [exists] = await db.query(
@@ -613,7 +622,6 @@ router.post('/allocations/copy-year', financeHeadOnly, async (req, res) => {
         [src.budget_entity, src.asset_group, src.asset_type, src.budget_type, targetYear]
       );
       if (exists.length > 0) {
-        skipped++;
         continue;
       }
 
@@ -638,8 +646,8 @@ router.post('/allocations/copy-year', financeHeadOnly, async (req, res) => {
     res.json({
       success: true,
       created,
-      skipped,
-      message: `Initialized ${created} budget allocation(s) for Calendar Year ${targetYear} with ₹0 allocated${skipped ? ` (${skipped} already existed)` : ''}.`
+      reset,
+      message: `Calendar Year ${targetYear} initialized with ₹0 allocated (${created} created, ${reset} existing reset to ₹0).`
     });
   } catch (err) {
     console.error('Copy year budget error:', err);
