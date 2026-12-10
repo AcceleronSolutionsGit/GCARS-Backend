@@ -141,7 +141,7 @@ router.get('/dashboard-summary', async (req, res) => {
  */
 router.get('/all-requests', async (req, res) => {
   try {
-    const { status, year, sbu, request_type, search = '' } = req.query;
+    const { status, year, sbu, request_type, search = '', from_date, to_date, asset_group, asset_type } = req.query;
 
     const ORG_REPORT_ROLES = ['admin', 'superadmin', 'super_admin', 'finance', 'finance_admin', 'cfo', 'cmd', 'report_view'];
     const canViewAll = ORG_REPORT_ROLES.includes(req.user?.user_type) ||
@@ -195,6 +195,10 @@ router.get('/all-requests', async (req, res) => {
       }
     }
     if (sbu)          { where += ' AND me.sbu LIKE ?';            params.push(`%${sbu}%`); }
+    if (from_date)    { where += ' AND DATE(cr.created_at) >= ?'; params.push(from_date); }
+    if (to_date)      { where += ' AND DATE(cr.created_at) <= ?'; params.push(to_date); }
+    if (asset_group)  { where += ' AND at2.asset_group = ?';      params.push(asset_group); }
+    if (asset_type)   { where += ' AND cr.asset_type = ?';        params.push(asset_type); }
     if (search)       {
       where += ' AND (cr.capex_no LIKE ? OR cr.asset_name LIKE ? OR me.name LIKE ?)';
       params.push(`%${search}%`, `%${search}%`, `%${search}%`);
@@ -232,6 +236,262 @@ router.get('/all-requests', async (req, res) => {
     res.json({ success: true, data: rows, total: rows.length });
   } catch (err) {
     console.error('Reports all-requests error:', err);
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────
+//  GET /api/reports/budget-actual (Legacy Budget Vs Actual Report)
+// ─────────────────────────────────────────────────────────────
+router.get('/budget-actual', async (req, res) => {
+  try {
+    const { year = new Date().getFullYear(), asset_group, budget_type, sbu, search = '' } = req.query;
+
+    let where = "WHERE ca.status = 'Active'";
+    const params = [];
+    if (year && String(year).toLowerCase() !== 'all') {
+      where += ' AND ca.year = ?';
+      params.push(year);
+    }
+    if (asset_group) { where += ' AND ca.asset_group = ?'; params.push(asset_group); }
+    if (budget_type) { where += ' AND ca.budget_type = ?'; params.push(budget_type); }
+    if (sbu)         { where += ' AND s.sbu_name LIKE ?';  params.push(`%${sbu}%`); }
+    if (search) {
+      where += ' AND (be.entity_name LIKE ? OR at2.asset_name LIKE ? OR s.sbu_name LIKE ? OR bf.b_func LIKE ? OR l.location LIKE ? OR ca.description LIKE ?)';
+      const q = `%${search}%`;
+      params.push(q, q, q, q, q, q);
+    }
+
+    const [rows] = await db.query(
+      `SELECT ca.id, ca.year, ca.budget_type as budget_type_id,
+              ag.name as asset_group,
+              COALESCE(at2.asset_name, 'All Types') as asset_type,
+              bt.budget_type as budget_type,
+              COALESCE(be.entity_name, 'Global') as entity_name,
+              COALESCE(s.sbu_name, 'ALL') as sbu,
+              COALESCE(bf.b_func, 'ALL') as broad_function,
+              COALESCE(l.location, 'ALL') as location,
+              ca.description,
+              COALESCE(ca.budgeted_amount, 0) as budgeted_amount,
+              COALESCE(ca.committed_amount, 0) as committed_amount,
+              COALESCE(ca.budget_amount_consumed, 0) as consumed_amount,
+              COALESCE(ca.sap_actual_amount, 0) as sap_actual_amount,
+              (COALESCE(ca.budgeted_amount, 0) - COALESCE(ca.committed_amount, 0) - COALESCE(ca.budget_amount_consumed, 0)) as available_amount,
+              ROUND(((COALESCE(ca.committed_amount, 0) + COALESCE(ca.budget_amount_consumed, 0)) / NULLIF(ca.budgeted_amount, 0)) * 100, 2) as utilization_pct
+       FROM capex_allocation ca
+       LEFT JOIN capex_budget_entity be ON be.id = ca.budget_entity
+       LEFT JOIN capex_master_asset_group ag ON ag.id = ca.asset_group
+       LEFT JOIN capex_master_asset_type at2 ON at2.id = ca.asset_type
+       LEFT JOIN capex_budget_type bt ON bt.id = ca.budget_type
+       LEFT JOIN capex_master_sbu_master s ON s.id = be.sbu_id
+       LEFT JOIN capex_master_broad_function bf ON bf.id = be.b_fun_id
+       LEFT JOIN capex_master_location l ON l.id = be.loc_id
+       ${where}
+       ORDER BY ca.asset_group ASC, ca.asset_type ASC, s.sbu_name ASC`,
+      params
+    );
+
+    res.json({ success: true, data: rows, total: rows.length });
+  } catch (err) {
+    console.error('Reports budget-actual error:', err);
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────
+//  GET /api/reports/ytd (Legacy YTD SBU-Wise Summary Report)
+// ─────────────────────────────────────────────────────────────
+router.get('/ytd', async (req, res) => {
+  try {
+    const { year = new Date().getFullYear() } = req.query;
+
+    const [reqRows] = await db.query(
+      `SELECT COALESCE(me.sbu, 'Unassigned') as sbu,
+              COUNT(*) as total_requests,
+              SUM(CASE WHEN cr.status IN ('Approved', 'Sanction number generated', 'SANCTION NUMBER GENERATED', 'COMPLETE', 'PO CREATED', 'ASSET CREATED') THEN 1 ELSE 0 END) as approved_count,
+              SUM(CASE WHEN cr.status IN ('Pending', 'Initiated', 'IN PROGRESS', 'IN STOCK') THEN 1 ELSE 0 END) as pending_count,
+              SUM(CASE WHEN cr.status IN ('Rejected', 'REJECT', 'FAIL') THEN 1 ELSE 0 END) as rejected_count,
+              COALESCE(SUM(COALESCE(cr.amount_ext_gst, cr.approve_amount, cr.actual_cost, 0)), 0) as requested_amount,
+              COALESCE(SUM(CASE WHEN cr.status IN ('Approved', 'Sanction number generated', 'SANCTION NUMBER GENERATED', 'COMPLETE', 'PO CREATED', 'ASSET CREATED')
+                                THEN COALESCE(cr.amount_ext_gst, cr.approve_amount, cr.actual_cost, 0) ELSE 0 END), 0) as approved_amount
+       FROM capex_request cr
+       LEFT JOIN (SELECT emp_no, MAX(sbu) as sbu FROM capex_master_employee GROUP BY emp_no) me ON me.emp_no = cr.emp_no
+       WHERE YEAR(cr.created_at) = ?
+       GROUP BY COALESCE(me.sbu, 'Unassigned')
+       ORDER BY requested_amount DESC`,
+      [year]
+    );
+
+    const [budRows] = await db.query(
+      `SELECT COALESCE(s.sbu_name, 'ALL') as sbu,
+              COALESCE(SUM(ca.budgeted_amount), 0) as budgeted_amount,
+              COALESCE(SUM(ca.committed_amount), 0) as committed_amount,
+              COALESCE(SUM(ca.budget_amount_consumed), 0) as consumed_amount
+       FROM capex_allocation ca
+       LEFT JOIN capex_budget_entity be ON be.id = ca.budget_entity
+       LEFT JOIN capex_master_sbu_master s ON s.id = be.sbu_id
+       WHERE ca.status = 'Active' AND ca.year = ?
+       GROUP BY COALESCE(s.sbu_name, 'ALL')`,
+      [year]
+    );
+
+    const budMap = {};
+    budRows.forEach(b => { budMap[String(b.sbu).toLowerCase()] = b; });
+
+    const merged = reqRows.map(r => {
+      const b = budMap[String(r.sbu).toLowerCase()] || {};
+      const budgeted = Number(b.budgeted_amount || 0);
+      const committed = Number(b.committed_amount || 0);
+      const consumed = Number(b.consumed_amount || 0);
+      return {
+        ...r,
+        budgeted_amount: budgeted,
+        committed_amount: committed,
+        consumed_amount: consumed,
+        available_amount: budgeted - committed - consumed,
+        utilization_pct: budgeted > 0 ? Number((((committed + consumed) / budgeted) * 100).toFixed(2)) : 0
+      };
+    });
+
+    res.json({ success: true, data: merged, total: merged.length });
+  } catch (err) {
+    console.error('Reports ytd error:', err);
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────
+//  GET /api/reports/yoy (Legacy YoY Year-over-Year Report)
+// ─────────────────────────────────────────────────────────────
+router.get('/yoy', async (req, res) => {
+  try {
+    const [reqRows] = await db.query(
+      `SELECT YEAR(cr.created_at) as year,
+              COUNT(*) as total_requests,
+              SUM(CASE WHEN cr.budget_type = 3 OR cr.request_type = 'OPEX' THEN 1 ELSE 0 END) as opex_count,
+              SUM(CASE WHEN cr.budget_type != 3 AND COALESCE(cr.request_type, 'CAPEX') != 'OPEX' THEN 1 ELSE 0 END) as capex_count,
+              SUM(CASE WHEN cr.status IN ('Approved', 'Sanction number generated', 'SANCTION NUMBER GENERATED', 'COMPLETE', 'PO CREATED', 'ASSET CREATED') THEN 1 ELSE 0 END) as approved_count,
+              SUM(CASE WHEN cr.status IN ('Pending', 'Initiated', 'IN PROGRESS', 'IN STOCK') THEN 1 ELSE 0 END) as pending_count,
+              SUM(CASE WHEN cr.status IN ('Rejected', 'REJECT', 'FAIL') THEN 1 ELSE 0 END) as rejected_count,
+              COALESCE(SUM(COALESCE(cr.amount_ext_gst, cr.approve_amount, cr.actual_cost, 0)), 0) as requested_amount,
+              COALESCE(SUM(CASE WHEN cr.status IN ('Approved', 'Sanction number generated', 'SANCTION NUMBER GENERATED', 'COMPLETE', 'PO CREATED', 'ASSET CREATED')
+                                THEN COALESCE(cr.amount_ext_gst, cr.approve_amount, cr.actual_cost, 0) ELSE 0 END), 0) as approved_amount
+       FROM capex_request cr
+       WHERE cr.created_at IS NOT NULL
+       GROUP BY YEAR(cr.created_at)
+       ORDER BY year DESC`
+    );
+
+    const [budRows] = await db.query(
+      `SELECT year,
+              COALESCE(SUM(budgeted_amount), 0) as budgeted_amount,
+              COALESCE(SUM(committed_amount), 0) as committed_amount,
+              COALESCE(SUM(budget_amount_consumed), 0) as consumed_amount
+       FROM capex_allocation
+       WHERE status = 'Active' AND year IS NOT NULL
+       GROUP BY year`
+    );
+
+    const budMap = {};
+    budRows.forEach(b => { budMap[b.year] = b; });
+
+    const yearsSet = new Set([...reqRows.map(r => r.year), ...budRows.map(b => b.year)]);
+    const reqMap = {};
+    reqRows.forEach(r => { reqMap[r.year] = r; });
+
+    const data = [...yearsSet].filter(Boolean).sort((a, b) => b - a).map(yr => {
+      const r = reqMap[yr] || {};
+      const b = budMap[yr] || {};
+      const budgeted = Number(b.budgeted_amount || 0);
+      const consumed = Number(b.consumed_amount || 0);
+      const committed = Number(b.committed_amount || 0);
+      return {
+        year: yr,
+        total_requests: Number(r.total_requests || 0),
+        capex_count: Number(r.capex_count || 0),
+        opex_count: Number(r.opex_count || 0),
+        approved_count: Number(r.approved_count || 0),
+        pending_count: Number(r.pending_count || 0),
+        rejected_count: Number(r.rejected_count || 0),
+        requested_amount: Number(r.requested_amount || 0),
+        approved_amount: Number(r.approved_amount || 0),
+        budgeted_amount: budgeted,
+        committed_amount: committed,
+        consumed_amount: consumed,
+        utilization_pct: budgeted > 0 ? Number((((committed + consumed) / budgeted) * 100).toFixed(2)) : 0
+      };
+    });
+
+    res.json({ success: true, data, total: data.length });
+  } catch (err) {
+    console.error('Reports yoy error:', err);
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────
+//  GET /api/reports/asset-wise (Legacy Asset-Wise Summary Report)
+// ─────────────────────────────────────────────────────────────
+router.get('/asset-wise', async (req, res) => {
+  try {
+    const { year = new Date().getFullYear(), asset_group } = req.query;
+
+    let reqWhere = 'WHERE 1=1';
+    const reqParams = [];
+    if (year && String(year).toLowerCase() !== 'all') {
+      reqWhere += ' AND YEAR(cr.created_at) = ?';
+      reqParams.push(year);
+    }
+    if (asset_group) {
+      reqWhere += ' AND at2.asset_group = ?';
+      reqParams.push(asset_group);
+    }
+
+    const [rows] = await db.query(
+      `SELECT COALESCE(ag.name, 'Unassigned') as asset_group,
+              COALESCE(at2.asset_name, 'Other') as asset_type,
+              cr.asset_type as asset_type_id,
+              COUNT(*) as total_requests,
+              SUM(CASE WHEN cr.status IN ('Approved', 'Sanction number generated', 'SANCTION NUMBER GENERATED', 'COMPLETE', 'PO CREATED', 'ASSET CREATED') THEN 1 ELSE 0 END) as approved_count,
+              SUM(CASE WHEN cr.status IN ('Pending', 'Initiated', 'IN PROGRESS', 'IN STOCK') THEN 1 ELSE 0 END) as pending_count,
+              SUM(CASE WHEN cr.status IN ('Rejected', 'REJECT', 'FAIL') THEN 1 ELSE 0 END) as rejected_count,
+              COALESCE(SUM(COALESCE(cr.amount_ext_gst, cr.approve_amount, cr.actual_cost, 0)), 0) as requested_amount,
+              COALESCE(SUM(CASE WHEN cr.status IN ('Approved', 'Sanction number generated', 'SANCTION NUMBER GENERATED', 'COMPLETE', 'PO CREATED', 'ASSET CREATED')
+                                THEN COALESCE(cr.amount_ext_gst, cr.approve_amount, cr.actual_cost, 0) ELSE 0 END), 0) as approved_amount
+       FROM capex_request cr
+       LEFT JOIN capex_master_asset_type at2 ON at2.id = cr.asset_type
+       LEFT JOIN capex_master_asset_group ag ON ag.id = at2.asset_group
+       ${reqWhere}
+       GROUP BY COALESCE(ag.name, 'Unassigned'), COALESCE(at2.asset_name, 'Other'), cr.asset_type
+       ORDER BY requested_amount DESC`,
+      reqParams
+    );
+
+    const [budRows] = await db.query(
+      `SELECT asset_type,
+              COALESCE(SUM(budgeted_amount), 0) as budgeted_amount,
+              COALESCE(SUM(budget_amount_consumed), 0) as consumed_amount
+       FROM capex_allocation
+       WHERE status = 'Active' ${year && String(year).toLowerCase() !== 'all' ? 'AND year = ?' : ''}
+       GROUP BY asset_type`,
+      year && String(year).toLowerCase() !== 'all' ? [year] : []
+    );
+
+    const budMap = {};
+    budRows.forEach(b => { budMap[b.asset_type] = b; });
+
+    const data = rows.map(r => {
+      const b = budMap[r.asset_type_id] || {};
+      return {
+        ...r,
+        budgeted_amount: Number(b.budgeted_amount || 0),
+        consumed_amount: Number(b.consumed_amount || 0)
+      };
+    });
+
+    res.json({ success: true, data, total: data.length });
+  } catch (err) {
+    console.error('Reports asset-wise error:', err);
     res.status(500).json({ success: false, message: 'Server error' });
   }
 });

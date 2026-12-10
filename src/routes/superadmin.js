@@ -583,15 +583,14 @@ router.post('/allocations/bulk-upload', financeHeadOnly, async (req, res) => {
   }
 });
 
-// POST /api/superadmin/allocations/copy-year - Initialize a new calendar year's budgets from an existing year
+// POST /api/superadmin/allocations/copy-year - Initialize a new Calendar Year's budgets with ₹0 allocated/committed/consumed
 router.post('/allocations/copy-year', financeHeadOnly, async (req, res) => {
   try {
     const sourceYear = Number(req.body.sourceYear);
     const targetYear = Number(req.body.targetYear);
-    const adjustmentPct = Number(req.body.adjustmentPct || 0);
 
     if (!sourceYear || !targetYear || sourceYear === targetYear) {
-      return res.status(400).json({ success: false, message: 'Please provide distinct valid Source Year and Target Year' });
+      return res.status(400).json({ success: false, message: 'Please provide distinct valid Source Calendar Year and Target Calendar Year' });
     }
 
     const [srcRows] = await db.query(
@@ -599,12 +598,11 @@ router.post('/allocations/copy-year', financeHeadOnly, async (req, res) => {
       [sourceYear]
     );
     if (!srcRows.length) {
-      return res.status(404).json({ success: false, message: `No active budget allocations found for ${sourceYear}` });
+      return res.status(404).json({ success: false, message: `No active budget allocations found for Calendar Year ${sourceYear}` });
     }
 
     let created = 0;
     let skipped = 0;
-    const multiplier = 1 + (adjustmentPct / 100);
 
     for (const src of srcRows) {
       const [exists] = await db.query(
@@ -619,19 +617,18 @@ router.post('/allocations/copy-year', financeHeadOnly, async (req, res) => {
         continue;
       }
 
-      const newAmount = Math.round(Number(src.budgeted_amount || 0) * multiplier);
       await db.query(
         `INSERT INTO capex_allocation
-         (budget_entity, asset_group, asset_type, budget_type, budgeted_amount, committed_amount, budget_amount_consumed, year, description, created_by, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 'Active', NOW(), NOW())`,
+         (budget_entity, asset_group, asset_type, budget_type, budgeted_amount, committed_amount, budget_amount_consumed, procurement, year, description, created_by, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, 'Active', NOW(), NOW())`,
         [
           src.budget_entity,
           src.asset_group,
           src.asset_type,
           src.budget_type,
-          newAmount,
+          src.procurement || null,
           targetYear,
-          src.description || `Copied from FY ${sourceYear}`,
+          `Initialized for Calendar Year ${targetYear}`,
           req.user?.id || null
         ]
       );
@@ -642,11 +639,11 @@ router.post('/allocations/copy-year', financeHeadOnly, async (req, res) => {
       success: true,
       created,
       skipped,
-      message: `Initialized ${created} budget allocation(s) for ${targetYear} from ${sourceYear}${skipped ? ` (${skipped} already existed)` : ''}.`
+      message: `Initialized ${created} budget allocation(s) for Calendar Year ${targetYear} with ₹0 allocated${skipped ? ` (${skipped} already existed)` : ''}.`
     });
   } catch (err) {
     console.error('Copy year budget error:', err);
-    res.status(500).json({ success: false, message: 'Failed to copy budgets to new calendar year' });
+    res.status(500).json({ success: false, message: 'Failed to initialize new calendar year' });
   }
 });
 
