@@ -241,14 +241,13 @@ async function determineSpecificApprover(requestId, roleKey) {
            COALESCE(lbf.b_func, me.b_func, 'All') as requester_bfun, 
            COALESCE(cr.lcc_bfn, me.b_func_id) as requester_bfun_id, 
            COALESCE(cr.loc_sbu, me.sbu_id) as sbu_id,
-           COALESCE(lloc.id, me.location_id) as location_id,
+           me.location_id as location_id,
            COALESCE(me.rpt_code, NULL) as supervisor, 
            at.asset_group as group_id, ag.name as group_name
     FROM capex_request cr
     LEFT JOIN capex_master_employee me ON me.emp_no = cr.emp_no
     LEFT JOIN capex_master_sbu_master lsbu ON lsbu.id = cr.loc_sbu AND cr.is_loc_request = 'Y'
     LEFT JOIN capex_master_broad_function lbf ON lbf.id = cr.lcc_bfn AND cr.is_loc_request = 'Y'
-    LEFT JOIN capex_master_location lloc ON (lloc.loc_code = cr.loc_location OR CAST(lloc.id AS CHAR) = cr.loc_location) AND cr.is_loc_request = 'Y'
     LEFT JOIN capex_master_asset_type at ON at.id = cr.asset_type
     LEFT JOIN capex_master_asset_group ag ON ag.id = at.asset_group
     WHERE cr.id = ?
@@ -258,6 +257,14 @@ async function determineSpecificApprover(requestId, roleKey) {
 
   if (!reqs.length) return null;
   const request = reqs[0];
+
+  if (request.is_loc_request === 'Y' && request.loc_location) {
+    const [locLookup] = await db.query(
+      'SELECT id FROM capex_master_location WHERE BINARY loc_code = BINARY ? OR id = ? LIMIT 1',
+      [String(request.loc_location), Number(request.loc_location) || 0]
+    );
+    if (locLookup.length > 0) request.location_id = locLookup[0].id;
+  }
 
   if (roleKey === 'supervisor') {
     return request.supervisor;
@@ -613,8 +620,6 @@ router.get('/:id', async (req, res) => {
                be.entity_name as budget_entity_name,
                lsbu.sbu_name as loc_sbu_name,
                lbf.b_func as loc_bfun_name,
-               lloc.location as loc_location_name,
-               lloc.id as loc_location_id,
                ame.name as active_approver_name
         FROM capex_request cr
         LEFT JOIN users u ON u.emp_no = cr.emp_no
@@ -627,7 +632,6 @@ router.get('/:id', async (req, res) => {
         LEFT JOIN capex_budget_entity be ON be.id = al.budget_entity
         LEFT JOIN capex_master_sbu_master lsbu ON lsbu.id = cr.loc_sbu AND cr.is_loc_request = 'Y'
         LEFT JOIN capex_master_broad_function lbf ON lbf.id = cr.lcc_bfn AND cr.is_loc_request = 'Y'
-        LEFT JOIN capex_master_location lloc ON (lloc.loc_code = cr.loc_location OR CAST(lloc.id AS CHAR) = cr.loc_location) AND cr.is_loc_request = 'Y'
         WHERE cr.id = ?
         ORDER BY me.id DESC
         LIMIT 1`,
@@ -635,6 +639,17 @@ router.get('/:id', async (req, res) => {
     );
     if (!rows.length) return res.status(404).json({ success: false, message: 'Request not found' });
     const request = rows[0];
+
+    if (request.is_loc_request === 'Y' && request.loc_location) {
+      const [locLookup] = await db.query(
+        'SELECT id, location FROM capex_master_location WHERE BINARY loc_code = BINARY ? OR id = ? LIMIT 1',
+        [String(request.loc_location), Number(request.loc_location) || 0]
+      );
+      if (locLookup.length > 0) {
+        request.loc_location_id = locLookup[0].id;
+        request.loc_location_name = locLookup[0].location;
+      }
+    }
 
     const isAdmin = ['admin', 'superadmin', 'super_admin'].includes(req.user.user_type) || req.user.roles?.some(r => ['admin', 'superadmin', 'super_admin'].includes(r));
     const isOwner = String(request.emp_no) === String(req.user.emp_no);
