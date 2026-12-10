@@ -923,12 +923,18 @@ router.post('/', upload.array('attachments', 10), async (req, res) => {
 
     let final_budget_allocation_id = budget_allocation_id || null;
 
-    if (!asset_name || !asset_type || !expected_date || amount_ext_gst === undefined || amount_ext_gst === '') {
+    // Auto-determine request_type from budget_type if needed
+    if (Number(budget_type) === 3 && (!request_type || request_type === 'CAPEX')) {
+      request_type = 'OPEX';
+    }
+    const isOpexSubmission = Number(budget_type) === 3 || String(request_type || '').toUpperCase() === 'OPEX';
+
+    if (!asset_name || !asset_type || !expected_date || (!isOpexSubmission && (amount_ext_gst === undefined || amount_ext_gst === ''))) {
       return res.status(400).json({ success: false, message: 'Required fields are missing (Asset Name, Asset Type, Expected Date, and Amount)' });
     }
 
-    const amountVal = Number(amount_ext_gst);
-    if (isNaN(amountVal) || amountVal <= 0) {
+    const amountVal = isOpexSubmission ? null : Number(amount_ext_gst);
+    if (!isOpexSubmission && (isNaN(amountVal) || amountVal <= 0)) {
       return res.status(400).json({ success: false, message: 'Amount must be greater than 0' });
     }
     const expDate = new Date(expected_date);
