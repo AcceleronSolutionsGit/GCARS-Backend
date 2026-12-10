@@ -275,8 +275,7 @@ router.get('/dashboard', cfoOrAdmin, async (req, res) => {
 // GET /api/superadmin/allocations - list allocations with pagination/filters
 router.get('/allocations', financeHeadOnly, async (req, res) => {
   try {
-    const { year, page = 1, limit = 50, search = '', asset_group, budget_type } = req.query;
-    console.log('[DEBUG] Allocations Filter:', { year, page, limit, search, asset_group, budget_type });
+    const { year, page = 1, limit = 50, search = '', asset_group, budget_type, budget_entity } = req.query;
     const offset = (Number(page) - 1) * Number(limit);
     
     let baseQ = `FROM capex_allocation ca
@@ -287,7 +286,8 @@ router.get('/allocations', financeHeadOnly, async (req, res) => {
                 WHERE ca.status != 'Delete'`;
     const params = [];
     
-    if (year) { baseQ += ' AND ca.year = ?'; params.push(year); }
+    if (year && String(year).toLowerCase() !== 'all') { baseQ += ' AND ca.year = ?'; params.push(year); }
+    if (budget_entity) { baseQ += ' AND ca.budget_entity = ?'; params.push(budget_entity); }
     if (asset_group) { baseQ += ' AND ca.asset_group = ?'; params.push(asset_group); }
     if (budget_type) { baseQ += ' AND ca.budget_type = ?'; params.push(budget_type); }
     if (search) {
@@ -300,9 +300,11 @@ router.get('/allocations', financeHeadOnly, async (req, res) => {
     const [countRows] = await db.query(`SELECT COUNT(*) as cnt ${baseQ}`, params);
     const total = countRows[0].cnt;
 
-    const dataQ = `SELECT ca.*, be.entity_name, ag.name as asset_group_name, at2.asset_name as asset_type_name, bt.budget_type as budget_type_name
+    const dataQ = `SELECT ca.*, be.entity_name, ag.name as asset_group_name,
+                          at2.asset_name as asset_type_name, at2.procurement_indicator,
+                          bt.budget_type as budget_type_name
                   ${baseQ}
-                  ORDER BY ca.created_at DESC LIMIT ? OFFSET ?`;
+                  ORDER BY ca.year DESC, ca.created_at DESC LIMIT ? OFFSET ?`;
     
     const dataParams = [...params, Number(limit), offset];
     const [rows] = await db.query(dataQ, dataParams);
@@ -314,10 +316,10 @@ router.get('/allocations', financeHeadOnly, async (req, res) => {
   }
 });
 
-// POST /api/superadmin/allocations - create allocation
+// POST /api/superadmin/allocations - create allocation (matches legacy BudgetController::capexAllocationSave)
 router.post('/allocations', financeHeadOnly, async (req, res) => {
   try {
-    let { sbu_id, bfun_id, loc_id, asset_group, asset_type, budget_type, budgeted_amount, year, description } = req.body;
+    let { sbu_id, bfun_id, loc_id, asset_group, asset_type, budget_type, budgeted_amount, year, description, procurement } = req.body;
     
     let budget_entity = req.body.budget_entity;
 
@@ -339,7 +341,6 @@ router.post('/allocations', financeHeadOnly, async (req, res) => {
       if (existing.length > 0) {
         budget_entity = existing[0].id;
       } else {
-        // Create new entity
         const [[sbu]] = await db.query("SELECT sbu_name FROM capex_master_sbu_master WHERE id = ?", [sbu_id]);
         const [[fun]] = await db.query("SELECT b_func FROM capex_master_broad_function WHERE id = ?", [bfun_id]);
         let loc = null;
@@ -348,11 +349,11 @@ router.post('/allocations', financeHeadOnly, async (req, res) => {
           loc = locRow;
         }
         
-        const entityName = `${sbu?.sbu_name || 'SBU'} - ${fun?.b_func || 'FUN'} - ${loc?.location || 'ALL'}`;
+        const entityName = [sbu?.sbu_name, fun?.b_func, loc?.location].filter(Boolean).join('-') || 'ALL';
         
         const [entResult] = await db.query(
-          "INSERT INTO capex_budget_entity (entity_name, sbu_id, b_fun_id, loc_id, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'Active', NOW(), NOW())",
-          [entityName, sbu_id, bfun_id, finalLocId]
+          "INSERT INTO capex_budget_entity (entity_name, sbu_id, b_fun_id, loc_id, created_by, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'Active', NOW(), NOW())",
+          [entityName, sbu_id, bfun_id, finalLocId, req.user?.id || null]
         );
         budget_entity = entResult.insertId;
       }
@@ -362,12 +363,34 @@ router.post('/allocations', financeHeadOnly, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Budget Entity or SBU & Broad Function combination required' });
     }
 
-    const [result] = await db.query(
-      `INSERT INTO capex_allocation (budget_entity, asset_group, asset_type, budget_type, budgeted_amount, year, description, status, created_at, updated_at) 
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'Active', NOW(), NOW())`,
-      [budget_entity, asset_group, asset_type, budget_type, budgeted_amount, year || new Date().getFullYear(), description]
+    const finalYear = Number(year) || new Date().getFullYear();
+    const finalAssetType = asset_type ? Number(asset_type) : null;
+
+    // Legacy duplicate guard: same entity + asset_type + budget_type + year
+    const [dupRows] = await db.query(
+      `SELECT id FROM capex_allocation
+       WHERE budget_entity = ? AND COALESCE(asset_type, 0) = COALESCE(?, 0)
+         AND budget_type = ? AND year = ? AND status != 'Delete'
+       LIMIT 1`,
+      [budget_entity, finalAssetType, budget_type, finalYear]
     );
-    res.status(201).json({ success: true, id: result.insertId });
+    if (dupRows.length > 0) {
+      return res.status(409).json({ success: false, message: 'Budget allocation already exists for this Entity, Asset Type, Budget Type & Year!' });
+    }
+
+    // Auto-resolve procurement indicator from asset type if not explicitly provided
+    let finalProcurement = procurement || null;
+    if (!finalProcurement && finalAssetType) {
+      const [atRow] = await db.query('SELECT procurement_indicator FROM capex_master_asset_type WHERE id = ? LIMIT 1', [finalAssetType]);
+      if (atRow.length > 0) finalProcurement = atRow[0].procurement_indicator || null;
+    }
+
+    const [result] = await db.query(
+      `INSERT INTO capex_allocation (budget_entity, asset_group, asset_type, budget_type, budgeted_amount, procurement, year, description, created_by, status, created_at, updated_at) 
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Active', NOW(), NOW())`,
+      [budget_entity, asset_group, finalAssetType, budget_type, budgeted_amount, finalProcurement, finalYear, description || '', req.user?.id || null]
+    );
+    res.status(201).json({ success: true, id: result.insertId, message: 'Budget added successfully!' });
   } catch (err) {
     console.error(err);
     res.status(500).json({ success: false, message: 'Server error' });
@@ -631,31 +654,168 @@ router.post('/allocations/copy-year', financeHeadOnly, async (req, res) => {
 router.put('/allocations/:id', financeHeadOnly, async (req, res) => {
   try {
     const { budgeted_amount, description, status } = req.body;
+    const [existing] = await db.query('SELECT committed_amount, budget_amount_consumed FROM capex_allocation WHERE id = ? LIMIT 1', [req.params.id]);
+    if (!existing.length) return res.status(404).json({ success: false, message: 'Allocation not found' });
+
+    const utilized = Number(existing[0].committed_amount || 0) + Number(existing[0].budget_amount_consumed || 0);
+    if (Number(budgeted_amount) < utilized) {
+      return res.status(400).json({
+        success: false,
+        message: `Budget amount cannot be less than already committed + consumed (₹${utilized.toLocaleString('en-IN')}).`
+      });
+    }
+
     await db.query(
-      `UPDATE capex_allocation SET budgeted_amount = ?, description = ?, status = ?, updated_at = NOW() WHERE id = ?`,
-      [budgeted_amount, description, status, req.params.id]
+      `UPDATE capex_allocation SET budgeted_amount = ?, description = ?, status = ?, created_by = ?, updated_at = NOW() WHERE id = ?`,
+      [budgeted_amount, description, status || 'Active', req.user?.id || null, req.params.id]
     );
-    res.json({ success: true, message: 'Allocation updated' });
+    res.json({ success: true, message: 'Budget updated successfully!' });
   } catch (err) {
     res.status(500).json({ success: false, message: 'Server error' });
   }
 });
 
-// DELETE /api/superadmin/allocations/:id
-router.delete('/allocations/:id', financeHeadOnly, async (req, res) => {
+// PUT /api/superadmin/allocations/:id/toggle - Active/Inactive switch (legacy capexAllocationStatusSave)
+router.put('/allocations/:id/toggle', financeHeadOnly, async (req, res) => {
   try {
-    await db.query("UPDATE capex_allocation SET status = 'Delete' WHERE id = ?", [req.params.id]);
-    res.json({ success: true, message: 'Allocation deleted' });
+    const [rows] = await db.query('SELECT status FROM capex_allocation WHERE id = ? LIMIT 1', [req.params.id]);
+    if (!rows.length) return res.status(404).json({ success: false, message: 'Allocation not found' });
+    const nextStatus = rows[0].status === 'Active' ? 'Inactive' : 'Active';
+    await db.query('UPDATE capex_allocation SET status = ?, created_by = ?, updated_at = NOW() WHERE id = ?', [nextStatus, req.user?.id || null, req.params.id]);
+    res.json({ success: true, status: nextStatus, message: `Budget status changed to ${nextStatus}` });
   } catch (err) {
     res.status(500).json({ success: false, message: 'Server error' });
   }
 });
+
+// DELETE /api/superadmin/allocations/:id (legacy capexAllocationDelete: block delete if linked requests exist)
+router.delete('/allocations/:id', financeHeadOnly, async (req, res) => {
+  try {
+    const [linked] = await db.query('SELECT id FROM capex_request WHERE budget_allocation_id = ? LIMIT 1', [req.params.id]);
+    if (linked.length > 0) {
+      return res.status(400).json({ success: false, message: 'Budget delete failed: Requests already exist against this budget allocation!' });
+    }
+    await db.query("UPDATE capex_allocation SET status = 'Delete', created_by = ?, updated_at = NOW() WHERE id = ?", [req.user?.id || null, req.params.id]);
+    res.json({ success: true, message: 'Budget deleted successfully!' });
+  } catch (err) {
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+// ── BUDGET ENTITIES (Budget Allotment Units — matches legacy BudgetController::budgetEntity*) ──
 
 // GET /api/superadmin/budget-entities
 router.get('/budget-entities', cfoOrAdmin, async (req, res) => {
   try {
-    const [rows] = await db.query("SELECT id, entity_name FROM capex_budget_entity WHERE status = 'Active' ORDER BY entity_name");
+    const { include_all, search = '' } = req.query;
+    let where = include_all ? "WHERE be.status != 'Delete'" : "WHERE be.status = 'Active'";
+    const params = [];
+    if (search) {
+      where += ' AND (be.entity_name LIKE ? OR s.sbu_name LIKE ? OR bf.b_func LIKE ? OR l.location LIKE ?)';
+      const s = `%${search}%`;
+      params.push(s, s, s, s);
+    }
+    const [rows] = await db.query(
+      `SELECT be.id, be.entity_name, be.sbu_id, be.b_fun_id, be.loc_id, be.status, be.created_at,
+              s.sbu_name, bf.b_func as b_fun_name, l.location as loc_name,
+              (SELECT COUNT(*) FROM capex_allocation ca WHERE ca.budget_entity = be.id AND ca.status != 'Delete') as allocation_count,
+              (SELECT COALESCE(SUM(ca.budgeted_amount), 0) FROM capex_allocation ca WHERE ca.budget_entity = be.id AND ca.status = 'Active') as total_budgeted
+       FROM capex_budget_entity be
+       LEFT JOIN capex_master_sbu_master s ON s.id = be.sbu_id
+       LEFT JOIN capex_master_broad_function bf ON bf.id = be.b_fun_id
+       LEFT JOIN capex_master_location l ON l.id = be.loc_id
+       ${where}
+       ORDER BY be.id DESC`,
+      params
+    );
     res.json({ success: true, data: rows });
+  } catch (err) {
+    console.error('Budget entities fetch error:', err);
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+// POST /api/superadmin/budget-entities - create Budget Entity (Finance Head only)
+router.post('/budget-entities', financeHeadOnly, async (req, res) => {
+  try {
+    const sbu_id = req.body.sbu_id ? Number(req.body.sbu_id) : null;
+    const b_fun_id = req.body.b_fun_id ? Number(req.body.b_fun_id) : null;
+    const loc_id = req.body.loc_id ? Number(req.body.loc_id) : null;
+    let entity_name = (req.body.entity_name || '').trim();
+
+    const [dup] = await db.query(
+      `SELECT id FROM capex_budget_entity
+       WHERE COALESCE(sbu_id, 0) = COALESCE(?, 0)
+         AND COALESCE(b_fun_id, 0) = COALESCE(?, 0)
+         AND COALESCE(loc_id, 0) = COALESCE(?, 0)
+         AND status != 'Delete'
+       LIMIT 1`,
+      [sbu_id, b_fun_id, loc_id]
+    );
+    if (dup.length > 0) {
+      return res.status(409).json({ success: false, message: 'Budget Entity already exists for this SBU / Broad Function / Location combination!' });
+    }
+
+    if (!entity_name) {
+      const parts = [];
+      if (sbu_id) { const [[r]] = await db.query('SELECT sbu_name FROM capex_master_sbu_master WHERE id = ?', [sbu_id]); if (r?.sbu_name) parts.push(r.sbu_name); }
+      if (b_fun_id) { const [[r]] = await db.query('SELECT b_func FROM capex_master_broad_function WHERE id = ?', [b_fun_id]); if (r?.b_func) parts.push(r.b_func); }
+      if (loc_id) { const [[r]] = await db.query('SELECT location FROM capex_master_location WHERE id = ?', [loc_id]); if (r?.location) parts.push(r.location); }
+      entity_name = parts.length ? parts.join('-') : 'ALL-ALL-ALL';
+    }
+
+    const [resIns] = await db.query(
+      `INSERT INTO capex_budget_entity (entity_name, sbu_id, b_fun_id, loc_id, created_by, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'Active', NOW(), NOW())`,
+      [entity_name, sbu_id, b_fun_id, loc_id, req.user?.id || null]
+    );
+    res.status(201).json({ success: true, id: resIns.insertId, entity_name, message: 'Budget entity added successfully!' });
+  } catch (err) {
+    console.error('Create budget entity error:', err);
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+// PUT /api/superadmin/budget-entities/:id - edit Budget Entity (Finance Head only)
+router.put('/budget-entities/:id', financeHeadOnly, async (req, res) => {
+  try {
+    const sbu_id = req.body.sbu_id ? Number(req.body.sbu_id) : null;
+    const b_fun_id = req.body.b_fun_id ? Number(req.body.b_fun_id) : null;
+    const loc_id = req.body.loc_id ? Number(req.body.loc_id) : null;
+    const entity_name = (req.body.entity_name || '').trim();
+
+    const [dup] = await db.query(
+      `SELECT id FROM capex_budget_entity
+       WHERE COALESCE(sbu_id, 0) = COALESCE(?, 0)
+         AND COALESCE(b_fun_id, 0) = COALESCE(?, 0)
+         AND COALESCE(loc_id, 0) = COALESCE(?, 0)
+         AND id != ? AND status != 'Delete'
+       LIMIT 1`,
+      [sbu_id, b_fun_id, loc_id, req.params.id]
+    );
+    if (dup.length > 0) {
+      return res.status(409).json({ success: false, message: 'Another Budget Entity already exists for this combination!' });
+    }
+
+    await db.query(
+      `UPDATE capex_budget_entity SET entity_name = ?, sbu_id = ?, b_fun_id = ?, loc_id = ?, created_by = ?, updated_at = NOW() WHERE id = ?`,
+      [entity_name || 'ALL', sbu_id, b_fun_id, loc_id, req.user?.id || null, req.params.id]
+    );
+    res.json({ success: true, message: 'Budget entity updated successfully!' });
+  } catch (err) {
+    console.error('Update budget entity error:', err);
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+// PUT /api/superadmin/budget-entities/:id/toggle - toggle Active/Inactive (Finance Head only)
+router.put('/budget-entities/:id/toggle', financeHeadOnly, async (req, res) => {
+  try {
+    const [rows] = await db.query('SELECT status FROM capex_budget_entity WHERE id = ? LIMIT 1', [req.params.id]);
+    if (!rows.length) return res.status(404).json({ success: false, message: 'Budget entity not found' });
+    const nextStatus = rows[0].status === 'Active' ? 'Inactive' : 'Active';
+    await db.query('UPDATE capex_budget_entity SET status = ?, created_by = ?, updated_at = NOW() WHERE id = ?', [nextStatus, req.user?.id || null, req.params.id]);
+    res.json({ success: true, status: nextStatus, message: `Budget entity status changed to ${nextStatus}` });
   } catch (err) {
     res.status(500).json({ success: false, message: 'Server error' });
   }
