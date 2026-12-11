@@ -1190,8 +1190,8 @@ router.post('/:id/approve', async (req, res) => {
 
     const request = rows[0];
 
-    // BUG-03: Terminal state guard
-    if (request.status === 'Approved' || request.status === 'Rejected') {
+    // BUG-03: Terminal state guard (prevent re-approving already finalized/sanctioned requests)
+    if (['Approved', 'Rejected', 'Sanction number generated', 'SANCTION NUMBER GENERATED', 'COMPLETE', 'REJECT'].includes(request.status)) {
        await connection.rollback();
        connection.release();
        return res.status(400).json({ success: false, message: 'Request is already finalized' });
@@ -1522,8 +1522,8 @@ router.post('/:id/reject', async (req, res) => {
     }
     const request = rows[0];
 
-    // BUG-03: Terminal state guard
-    if (request.status === 'Approved' || request.status === 'Rejected') {
+    // BUG-03: Terminal state guard (prevent re-approving already finalized/sanctioned requests)
+    if (['Approved', 'Rejected', 'Sanction number generated', 'SANCTION NUMBER GENERATED', 'COMPLETE', 'REJECT'].includes(request.status)) {
        await connection.rollback();
        connection.release();
        return res.status(400).json({ success: false, message: 'Request is already finalized' });
